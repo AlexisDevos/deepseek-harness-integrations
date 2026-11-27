@@ -1,0 +1,2484 @@
+From 71f246bf669b0123e73f1dcef24175fd7eca1a95 Mon Sep 17 00:00:00 2001
+From: AlexisDevos <87089628+AlexisDevos@users.noreply.github.com>
+Date: Mon, 17 Aug 2026 18:32:20 +0200
+Subject: [PATCH] feat(provider): add DeepSeek Harness (dsh) provider driver
+
+Adds a sixth harness alongside Codex, Claude, Cursor, Grok and OpenCode,
+driving the DeepSeek Harness JSON-RPC SDK runtime as a protocol client
+rather than by scraping a CLI.
+
+The runtime resolves its own API key from its own credential store, so no
+DeepSeek secret is stored, redacted, or persisted by T3.
+
+Structure follows the existing providers: DshDriver, DshProvider
+(probe/snapshot), DshAdapter (ProviderAdapterShape), DshRuntime (stdio
+JSON-RPC transport), plus headless text generation and the contracts,
+settings, icon and picker wiring.
+
+Capabilities absent from the DSH wire fail as typed validation errors:
+approval answers, structured user-input answers, and thread rollback. Tool
+permissions are a policy in the runtime's own composition instead.
+
+A runtime predating session/cancel answers JSON-RPC method-not-found; the
+adapter reports that as a capability gap naming the remedy rather than as a
+failed cancellation. Session teardown never depends on session/close and
+falls back to local cleanup, so the provider stays usable against a stock
+published runtime.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ apps/mobile/src/components/ProviderIcon.tsx   |  11 +
+ apps/server/src/provider/Drivers/DshDriver.ts | 157 ++++
+ .../src/provider/Layers/DshAdapter.test.ts    | 286 +++++++
+ apps/server/src/provider/Layers/DshAdapter.ts | 716 ++++++++++++++++++
+ .../server/src/provider/Layers/DshProvider.ts | 193 +++++
+ apps/server/src/provider/Layers/DshRuntime.ts | 357 +++++++++
+ .../src/provider/Layers/fake-dsh-runtime.ts   | 125 +++
+ apps/server/src/provider/builtInDrivers.ts    |   5 +-
+ .../src/textGeneration/DshTextGeneration.ts   | 196 +++++
+ .../src/textGeneration/TextGeneration.ts      |  10 +-
+ apps/web/src/components/Icons.tsx             |   6 +
+ .../src/components/chat/providerIconUtils.ts  |   3 +-
+ .../settings/DiagnosticsSettings.tsx          |   2 +-
+ .../settings/ProviderModelsSection.tsx        |   1 +
+ .../components/settings/providerDriverMeta.ts |  10 +-
+ apps/web/src/lib/contextWindow.ts             |   2 +
+ apps/web/src/session-logic.ts                 |   6 +
+ packages/contracts/src/model.ts               |   5 +
+ packages/contracts/src/settings.ts            |  76 ++
+ 19 files changed, 2161 insertions(+), 6 deletions(-)
+ create mode 100644 apps/server/src/provider/Drivers/DshDriver.ts
+ create mode 100644 apps/server/src/provider/Layers/DshAdapter.test.ts
+ create mode 100644 apps/server/src/provider/Layers/DshAdapter.ts
+ create mode 100644 apps/server/src/provider/Layers/DshProvider.ts
+ create mode 100644 apps/server/src/provider/Layers/DshRuntime.ts
+ create mode 100644 apps/server/src/provider/Layers/fake-dsh-runtime.ts
+ create mode 100644 apps/server/src/textGeneration/DshTextGeneration.ts
+
+diff --git a/apps/mobile/src/components/ProviderIcon.tsx b/apps/mobile/src/components/ProviderIcon.tsx
+index 5eb69627f..636a45a72 100644
+--- a/apps/mobile/src/components/ProviderIcon.tsx
++++ b/apps/mobile/src/components/ProviderIcon.tsx
+@@ -59,6 +59,17 @@ export function ProviderIcon(props: ProviderIconProps) {
+     );
+   }
+ 
++  if (props.provider === "dsh") {
++    return (
++      <Svg width={size} height={size} viewBox="0 0 24 24">
++        <Path
++          fill="#4D6BFE"
++          d="M23.748 4.651c-.254-.124-.364.113-.512.233-.051.04-.094.09-.137.137-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.155-.708-.311-.955-.65-.172-.24-.219-.509-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.094.172.187.129.323-.082.28-.18.553-.266.833-.055.179-.137.218-.328.14a5.5 5.5 0 0 1-1.737-1.179c-.857-.828-1.631-1.743-2.597-2.46a12 12 0 0 0-.689-.47c-.985-.957.13-1.743.387-1.836.27-.098.094-.433-.778-.428-.872.003-1.67.295-2.687.685a3 3 0 0 1-.465.136 9.6 9.6 0 0 0-2.883-.101c-1.885.21-3.39 1.1-4.497 2.622C.082 8.776-.231 10.854.152 13.02c.403 2.284 1.568 4.175 3.36 5.653 1.857 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.132-.284 4.994-1.86.47.234.962.328 1.78.398.629.058 1.235-.031 1.705-.129.735-.155.684-.836.418-.961-2.155-1.004-1.682-.595-2.112-.926 1.095-1.295 2.768-3.598 3.284-6.733.05-.346.115-.834.108-1.114-.004-.171.035-.238.23-.257a4.2 4.2 0 0 0 1.545-.475c1.397-.763 1.96-2.016 2.093-3.517.02-.23-.004-.467-.247-.588M11.58 18.168c-2.088-1.642-3.101-2.183-3.52-2.16-.39.024-.32.472-.234.763.09.288.207.487.371.74.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.168-1.361-.801-2.5-1.86-3.301-3.306-.775-1.393-1.225-2.888-1.299-4.482-.02-.385.094-.522.477-.592a4.7 4.7 0 0 1 1.53-.038c2.131.311 3.946 1.264 5.467 2.774.868.86 1.525 1.887 2.202 2.89.72 1.066 1.494 2.082 2.48 2.915.348.291.626.513.892.677-.802.09-2.14.109-3.055-.615zm1.001-6.44a.306.306 0 0 1 .415-.287.3.3 0 0 1 .113.074.3.3 0 0 1 .086.214c0 .17-.136.307-.308.307a.303.303 0 0 1-.306-.307m3.11 1.596c-.2.081-.4.151-.591.16a1.25 1.25 0 0 1-.798-.254c-.274-.23-.47-.358-.551-.758a1.7 1.7 0 0 1 .015-.588c.07-.327-.007-.537-.238-.727-.188-.156-.426-.199-.689-.199a.6.6 0 0 1-.254-.078.253.253 0 0 1-.114-.358a1 1 0 0 1 .192-.21c.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.392.451.462.576.685.915.176.264.336.536.446.848.066.194-.02.353-.25.45"
++        />
++      </Svg>
++    );
++  }
++
+   // codex (and unknown drivers)
+   return (
+     <Svg width={size} height={size} viewBox="0 0 256 260" fill="none">
+diff --git a/apps/server/src/provider/Drivers/DshDriver.ts b/apps/server/src/provider/Drivers/DshDriver.ts
+new file mode 100644
+index 000000000..925374c97
+--- /dev/null
++++ b/apps/server/src/provider/Drivers/DshDriver.ts
+@@ -0,0 +1,157 @@
++/**
++ * DshDriver — `ProviderDriver` for the DeepSeek Harness runtime.
++ *
++ * Mirrors the OpenCode/Claude drivers: a plain value whose `create()` bundles
++ * `snapshot` / `adapter` / `textGeneration` closures over the per-instance
++ * `DshSettings`. The adapter spawns one `dsh-jsonrpc-agent <cordis.yml>`
++ * runtime per workspace cwd and speaks the SDK wire protocol; text generation
++ * runs one-shot `dsh --profile headless` subprocesses; the snapshot probe runs
++ * `dsh --version` plus a launch smoke of the runtime binary.
++ *
++ * @module provider/Drivers/DshDriver
++ */
++
++import { DshSettings, ProviderDriverKind, type ServerProvider } from "@t3tools/contracts";
++import * as Effect from "effect/Effect";
++import * as FileSystem from "effect/FileSystem";
++import * as Path from "effect/Path";
++import * as Schema from "effect/Schema";
++import { ChildProcessSpawner } from "effect/unstable/process";
++
++import { makeDshTextGeneration } from "../../textGeneration/DshTextGeneration.ts";
++import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
++import { ServerConfig } from "../../config.ts";
++import { ServerSettingsService } from "../../serverSettings.ts";
++import { ProviderDriverError } from "../Errors.ts";
++import { makeDshAdapter } from "../Layers/DshAdapter.ts";
++import { checkDshProviderStatus, makePendingDshProvider } from "../Layers/DshProvider.ts";
++import { makeManagedServerProvider } from "../makeManagedServerProvider.ts";
++import {
++  defaultProviderContinuationIdentity,
++  type ProviderDriver,
++  type ProviderInstance,
++} from "../ProviderDriver.ts";
++import type { ServerProviderDraft } from "../providerSnapshot.ts";
++import { mergeProviderInstanceEnvironment } from "../ProviderInstanceEnvironment.ts";
++import {
++  makePackageManagedProviderMaintenanceResolver,
++  resolveProviderMaintenanceCapabilitiesEffect,
++} from "../providerMaintenance.ts";
++import {
++  haveProviderSnapshotSettingsChanged,
++  makeProviderSnapshotSettingsSource,
++  type ProviderSnapshotSettings,
++} from "../providerUpdateSettings.ts";
++
++const decodeDshSettings = Schema.decodeSync(DshSettings);
++
++const DRIVER_KIND = ProviderDriverKind.make("dsh");
++
++const UPDATE = makePackageManagedProviderMaintenanceResolver({
++  provider: DRIVER_KIND,
++  npmPackageName: "@deepseek-ai/dsh",
++  homebrewFormula: null,
++  nativeUpdate: null,
++});
++
++export type DshDriverEnv =
++  | BackgroundPolicy.BackgroundPolicy
++  | ChildProcessSpawner.ChildProcessSpawner
++  | FileSystem.FileSystem
++  | Path.Path
++  | ServerConfig
++  | ServerSettingsService;
++
++const withInstanceIdentity =
++  (input: {
++    readonly instanceId: ProviderInstance["instanceId"];
++    readonly displayName: string | undefined;
++    readonly accentColor: string | undefined;
++    readonly continuationGroupKey: string;
++  }) =>
++  (snapshot: ServerProviderDraft): ServerProvider => ({
++    ...snapshot,
++    instanceId: input.instanceId,
++    driver: DRIVER_KIND,
++    ...(input.displayName ? { displayName: input.displayName } : {}),
++    ...(input.accentColor ? { accentColor: input.accentColor } : {}),
++    continuation: { groupKey: input.continuationGroupKey },
++  });
++
++export const DshDriver: ProviderDriver<DshSettings, DshDriverEnv> = {
++  driverKind: DRIVER_KIND,
++  metadata: {
++    displayName: "DeepSeek Harness",
++    supportsMultipleInstances: true,
++  },
++  configSchema: DshSettings,
++  defaultConfig: (): DshSettings => decodeDshSettings({}),
++  create: ({ instanceId, displayName, accentColor, environment, enabled, config }) =>
++    Effect.gen(function* () {
++      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
++      const processEnv = mergeProviderInstanceEnvironment(environment);
++      const continuationIdentity = defaultProviderContinuationIdentity({
++        driverKind: DRIVER_KIND,
++        instanceId,
++      });
++      const stampIdentity = withInstanceIdentity({
++        instanceId,
++        displayName,
++        accentColor,
++        continuationGroupKey: continuationIdentity.continuationKey,
++      });
++      const effectiveConfig = { ...config, enabled } satisfies DshSettings;
++      const maintenanceCapabilities = yield* resolveProviderMaintenanceCapabilitiesEffect(UPDATE, {
++        binaryPath: effectiveConfig.binaryPath,
++        env: processEnv,
++      });
++
++      const adapter = yield* makeDshAdapter({
++        instanceId,
++        settings: effectiveConfig,
++        environment: processEnv,
++      });
++      const textGeneration = yield* makeDshTextGeneration(effectiveConfig);
++
++      const checkProvider = checkDshProviderStatus(effectiveConfig).pipe(
++        Effect.map(stampIdentity),
++        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
++      );
++
++      const snapshotSettings = makeProviderSnapshotSettingsSource(
++        effectiveConfig,
++        yield* ServerSettingsService,
++      );
++      const snapshot = yield* makeManagedServerProvider<ProviderSnapshotSettings<DshSettings>>({
++        maintenanceCapabilities,
++        getSettings: snapshotSettings.getSettings,
++        streamSettings: snapshotSettings.streamSettings,
++        haveSettingsChanged: haveProviderSnapshotSettingsChanged,
++        initialSnapshot: (settings) =>
++          makePendingDshProvider(settings.provider).pipe(Effect.map(stampIdentity)),
++        checkProvider,
++      }).pipe(
++        Effect.mapError(
++          (cause) =>
++            new ProviderDriverError({
++              driver: DRIVER_KIND,
++              instanceId,
++              detail: `Failed to build DeepSeek Harness snapshot: ${cause.message ?? String(cause)}`,
++              cause,
++            }),
++        ),
++      );
++
++      return {
++        instanceId,
++        driverKind: DRIVER_KIND,
++        continuationIdentity,
++        displayName,
++        accentColor,
++        enabled,
++        snapshot,
++        adapter,
++        textGeneration,
++      } satisfies ProviderInstance;
++    }),
++};
+diff --git a/apps/server/src/provider/Layers/DshAdapter.test.ts b/apps/server/src/provider/Layers/DshAdapter.test.ts
+new file mode 100644
+index 000000000..75b6e54d5
+--- /dev/null
++++ b/apps/server/src/provider/Layers/DshAdapter.test.ts
+@@ -0,0 +1,286 @@
++// @effect-diagnostics nodeBuiltinImport:off
++/**
++ * DshAdapter tests — the adapter against a real scripted runtime subprocess
++ * (`fake-dsh-runtime.ts`). The only faked boundary is the model-owning
++ * runtime itself: the adapter's spawn, wire parsing, event mapping, cancel,
++ * and close paths all run for real.
++ */
++
++import * as NodeAssert from "node:assert/strict";
++import * as NodeURL from "node:url";
++
++import * as NodeServices from "@effect/platform-node/NodeServices";
++import { it } from "@effect/vitest";
++import {
++  ApprovalRequestId,
++  DshSettings,
++  ProviderDriverKind,
++  ProviderInstanceId,
++  type ProviderRuntimeEvent,
++  ThreadId,
++} from "@t3tools/contracts";
++import * as Cause from "effect/Cause";
++import * as Effect from "effect/Effect";
++import * as Exit from "effect/Exit";
++import * as Fiber from "effect/Fiber";
++import * as Layer from "effect/Layer";
++import * as Option from "effect/Option";
++import * as Schema from "effect/Schema";
++import * as Scope from "effect/Scope";
++import * as Stream from "effect/Stream";
++
++import { ServerConfig } from "../../config.ts";
++import {
++  ProviderAdapterProcessError,
++  ProviderAdapterValidationError,
++  type ProviderAdapterError,
++} from "../Errors.ts";
++import type { ProviderAdapterShape } from "../Services/ProviderAdapter.ts";
++import { makeDshAdapter } from "./DshAdapter.ts";
++
++const fakeRuntime = NodeURL.fileURLToPath(new URL("./fake-dsh-runtime.ts", import.meta.url));
++
++const INSTANCE_ID = ProviderInstanceId.make("dsh_test");
++
++type DshAdapter = ProviderAdapterShape<ProviderAdapterError>;
++
++const isProviderAdapterValidationError = Schema.is(ProviderAdapterValidationError);
++const isProviderAdapterProcessError = Schema.is(ProviderAdapterProcessError);
++
++const settings: DshSettings = {
++  enabled: true,
++  binaryPath: process.execPath,
++  cliPath: process.execPath,
++  cordisConfigPath: fakeRuntime,
++  provider: "deepseek-official",
++  model: "deepseek-v4-flash",
++  customModels: [],
++} as DshSettings;
++
++const threadId = (value: string): ThreadId => ThreadId.make(value);
++
++const dshAdapterTestLayer = ServerConfig.layerTest(process.cwd(), {
++  prefix: "t3code-dsh-adapter-test-",
++}).pipe(Layer.provideMerge(NodeServices.layer));
++
++const makeTestAdapter = (options?: {
++  readonly settings?: Partial<DshSettings>;
++  readonly environment?: NodeJS.ProcessEnv;
++}) =>
++  makeDshAdapter({
++    instanceId: INSTANCE_ID,
++    settings: options?.settings === undefined ? settings : { ...settings, ...options.settings },
++    ...(options?.environment === undefined ? {} : { environment: options.environment }),
++  });
++
++/** Drain canonical events up to and including the turn completion. */
++function drainUntilTurnCompleted(
++  adapter: DshAdapter,
++): Effect.Effect<ReadonlyArray<ProviderRuntimeEvent>, never, Scope.Scope> {
++  return Effect.gen(function* () {
++    const pull = yield* Stream.toPull(adapter.streamEvents);
++    const out: ProviderRuntimeEvent[] = [];
++    while (true) {
++      const chunk = yield* pull;
++      for (const event of chunk) {
++        out.push(event);
++        if (event.type === "turn.completed") return out;
++      }
++    }
++  }).pipe(
++    Effect.scoped,
++    Effect.timeout("10 seconds"),
++    Effect.matchEffect({ onFailure: () => Effect.succeed([]), onSuccess: Effect.succeed }),
++  );
++}
++
++it.layer(dshAdapterTestLayer)("DshAdapterLive", (it) => {
++  it.effect(
++    "starts a session, runs a turn, and streams canonical runtime events",
++    () =>
++      Effect.gen(function* () {
++        const adapter = yield* makeTestAdapter();
++        const session = yield* adapter.startSession({
++          threadId: threadId("t1"),
++          cwd: "/tmp",
++          runtimeMode: "auto",
++        });
++        NodeAssert.equal(session.status, "ready");
++        NodeAssert.equal(session.provider, ProviderDriverKind.make("dsh"));
++
++        const drainFiber = yield* Effect.forkScoped(drainUntilTurnCompleted(adapter));
++
++        const result = yield* adapter.sendTurn({ threadId: threadId("t1"), input: "hello" });
++        NodeAssert.equal(result.threadId, "t1");
++
++        const drained = yield* Fiber.join(drainFiber);
++        const types = new Set(drained.map((event) => event.type));
++        NodeAssert.ok(types.has("turn.started"));
++        NodeAssert.ok(types.has("content.delta"));
++        NodeAssert.ok(types.has("item.completed"));
++        NodeAssert.ok(types.has("turn.completed"));
++        NodeAssert.equal(yield* adapter.hasSession(threadId("t1")), true);
++
++        yield* adapter.stopAll();
++      }),
++    { timeout: 30_000 },
++  );
++
++  it.effect(
++    "cancels an active session through the wire",
++    () =>
++      Effect.gen(function* () {
++        const adapter = yield* makeTestAdapter();
++        yield* adapter.startSession({ threadId: threadId("t2"), cwd: "/tmp", runtimeMode: "auto" });
++        yield* adapter.sendTurn({ threadId: threadId("t2"), input: "long work" });
++        yield* adapter.interruptTurn(threadId("t2"));
++        const sessions = yield* adapter.listSessions();
++        NodeAssert.ok(sessions.some((session) => session.threadId === "t2"));
++        yield* adapter.stopAll();
++      }),
++    { timeout: 30_000 },
++  );
++
++  it.effect(
++    "stops a session and reports unknown threads",
++    () =>
++      Effect.gen(function* () {
++        const adapter = yield* makeTestAdapter();
++        yield* adapter.startSession({ threadId: threadId("t3"), cwd: "/tmp", runtimeMode: "auto" });
++        yield* adapter.stopSession(threadId("t3"));
++        NodeAssert.equal(yield* adapter.hasSession(threadId("t3")), false);
++        const failure = yield* adapter
++          .sendTurn({ threadId: threadId("t3"), input: "after close" })
++          .pipe(Effect.flip);
++        NodeAssert.ok(failure instanceof Error);
++        yield* adapter.stopAll();
++      }),
++    { timeout: 30_000 },
++  );
++
++  it.effect(
++    "rejects off-wire capabilities as validation errors",
++    () =>
++      Effect.gen(function* () {
++        const adapter = yield* makeTestAdapter();
++        const rollback = yield* adapter.rollbackThread(threadId("missing"), 1).pipe(Effect.flip);
++        NodeAssert.ok(isProviderAdapterValidationError(rollback));
++        const respond = yield* adapter
++          .respondToRequest(threadId("missing"), ApprovalRequestId.make("req-1"), "accept")
++          .pipe(Effect.flip);
++        NodeAssert.ok(isProviderAdapterValidationError(respond));
++        yield* adapter.stopAll();
++      }),
++    { timeout: 15_000 },
++  );
++
++  // Regression coverage for the try/catch-around-yield* bug: a rejected
++  // `Effect.promise` used to surface as an unhandled defect (`Die`), never
++  // reaching the adapter's declared `ProviderAdapterProcessError` channel
++  // because a JS `catch` around a failing `yield*` never runs. These assert
++  // on the `Exit`/`Cause` directly so a regression back to `Die` fails loudly
++  // instead of the test merely observing "some error happened".
++  it.effect(
++    "surfaces a failed spawn as a typed ProviderAdapterProcessError, not a defect",
++    () =>
++      Effect.gen(function* () {
++        const adapter = yield* makeTestAdapter({
++          settings: { binaryPath: "/nonexistent/dsh-jsonrpc-agent" },
++        });
++        const exit = yield* Effect.exit(
++          adapter.startSession({
++            threadId: threadId("t-spawn-fail"),
++            cwd: "/tmp",
++            runtimeMode: "auto",
++          }),
++        );
++
++        NodeAssert.equal(Exit.isFailure(exit), true);
++        if (Exit.isFailure(exit)) {
++          NodeAssert.equal(
++            Cause.hasDies(exit.cause),
++            false,
++            "expected a typed failure, not a defect",
++          );
++          const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
++          NodeAssert.ok(
++            isProviderAdapterProcessError(error),
++            `expected ProviderAdapterProcessError, got ${String(error)}`,
++          );
++        }
++
++        yield* adapter.stopAll();
++      }),
++    { timeout: 15_000 },
++  );
++
++  it.effect(
++    "surfaces a failed prompt as a typed ProviderAdapterProcessError, not a defect",
++    () =>
++      Effect.gen(function* () {
++        const adapter = yield* makeTestAdapter({ environment: { FAKE_PROMPT_ERROR: "boom" } });
++        yield* adapter.startSession({
++          threadId: threadId("t-prompt-fail"),
++          cwd: "/tmp",
++          runtimeMode: "auto",
++        });
++
++        const exit = yield* Effect.exit(
++          adapter.sendTurn({ threadId: threadId("t-prompt-fail"), input: "hello" }),
++        );
++
++        NodeAssert.equal(Exit.isFailure(exit), true);
++        if (Exit.isFailure(exit)) {
++          NodeAssert.equal(
++            Cause.hasDies(exit.cause),
++            false,
++            "expected a typed failure, not a defect",
++          );
++          const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
++          NodeAssert.ok(
++            isProviderAdapterProcessError(error),
++            `expected ProviderAdapterProcessError, got ${String(error)}`,
++          );
++        }
++
++        yield* adapter.stopAll();
++      }),
++    { timeout: 15_000 },
++  );
++
++  it.effect(
++    "reports a runtime without `session/cancel` as a capability gap, and still stops the session",
++    () =>
++      Effect.gen(function* () {
++        const adapter = yield* makeTestAdapter({ environment: { FAKE_NO_CANCEL: "1" } });
++        yield* adapter.startSession({
++          threadId: threadId("t-no-cancel"),
++          cwd: "/tmp",
++          runtimeMode: "auto",
++        });
++
++        const exit = yield* Effect.exit(adapter.interruptTurn(threadId("t-no-cancel")));
++
++        NodeAssert.equal(Exit.isFailure(exit), true);
++        if (Exit.isFailure(exit)) {
++          NodeAssert.equal(
++            Cause.hasDies(exit.cause),
++            false,
++            "expected a typed failure, not a defect",
++          );
++          const error = Option.getOrUndefined(Cause.findErrorOption(exit.cause));
++          NodeAssert.ok(
++            isProviderAdapterValidationError(error),
++            `expected the absent method to read as a capability gap, got ${String(error)}`,
++          );
++        }
++
++        // Teardown must not depend on the cancel method existing.
++        yield* adapter.stopSession(threadId("t-no-cancel"));
++        NodeAssert.equal(yield* adapter.hasSession(threadId("t-no-cancel")), false);
++
++        yield* adapter.stopAll();
++      }),
++    { timeout: 15_000 },
++  );
++});
+diff --git a/apps/server/src/provider/Layers/DshAdapter.ts b/apps/server/src/provider/Layers/DshAdapter.ts
+new file mode 100644
+index 000000000..901f50586
+--- /dev/null
++++ b/apps/server/src/provider/Layers/DshAdapter.ts
+@@ -0,0 +1,716 @@
++/**
++ * DshAdapter — T3 Code `ProviderAdapterShape` over the DeepSeek Harness SDK
++ * wire (`DshRuntime`).
++ *
++ * One runtime subprocess per workspace cwd (the wire `initialize.cwd` is
++ * shared by every session of a runtime), many wire sessions per runtime.
++ * `session.event` notifications map into the canonical `ProviderRuntimeEvent`
++ * stream; `session/cancel` backs `interruptTurn`, `session/close` backs
++ * `stopSession`. Approval answers and thread rollback are not on the wire and
++ * fail with `ProviderAdapterValidationError` (see Known Limitations in
++ * `docs/internals/glossary.md` for the dsh coupling).
++ *
++ * Runtimes are reference-counted per cwd (one ref per live session) and
++ * disposed once their last session closes; `ensureRuntime` single-flights
++ * concurrent spawns for the same cwd through an in-flight creation map so
++ * two racing `startSession` calls share one subprocess instead of leaking
++ * one. Each runtime's process cwd is the workspace cwd, and its
++ * `DSH_SESSION_ROOT` is pinned to a T3-owned directory under
++ * `ServerConfig.stateDir` so the runtime's session logs never land in the
++ * workspace or the server's own cwd. Notifications from a runtime are
++ * queued and drained by one serial fiber so consumers see them in wire
++ * order.
++ *
++ * @module provider/Layers/DshAdapter
++ */
++
++import * as NodeCrypto from "node:crypto";
++
++import {
++  EventId,
++  type DshSettings,
++  ProviderDriverKind,
++  type ProviderRuntimeEvent,
++  ProviderInstanceId,
++  type ProviderSession,
++  type ProviderTurnStartResult,
++  RuntimeItemId,
++  type ThreadId,
++  TurnId,
++} from "@t3tools/contracts";
++import * as DateTime from "effect/DateTime";
++import * as Deferred from "effect/Deferred";
++import * as Effect from "effect/Effect";
++import * as Fiber from "effect/Fiber";
++import * as FileSystem from "effect/FileSystem";
++import * as Path from "effect/Path";
++import * as Queue from "effect/Queue";
++import * as Stream from "effect/Stream";
++
++import { ServerConfig } from "../../config.ts";
++import {
++  ProviderAdapterProcessError,
++  ProviderAdapterSessionClosedError,
++  ProviderAdapterSessionNotFoundError,
++  ProviderAdapterValidationError,
++  type ProviderAdapterError,
++} from "../Errors.ts";
++import type { ProviderAdapterShape, ProviderThreadSnapshot } from "../Services/ProviderAdapter.ts";
++import {
++  DshRuntime,
++  DshRuntimeError,
++  isMethodNotFound,
++  type DshRuntimeNotification,
++} from "./DshRuntime.ts";
++
++const PROVIDER = ProviderDriverKind.make("dsh");
++
++/** The adapter contract, instantiated with this adapter's error union. */
++type DshAdapterShape = ProviderAdapterShape<ProviderAdapterError>;
++
++export interface DshAdapterOptions {
++  readonly instanceId: ProviderInstanceId;
++  readonly settings: DshSettings;
++  readonly environment?: NodeJS.ProcessEnv;
++}
++
++interface DshSessionState {
++  readonly threadId: ThreadId;
++  /** Wire session id minted for this thread. */
++  readonly wireSessionId: string;
++  status: "connecting" | "ready" | "running" | "error" | "closed";
++  readonly cwd: string;
++  readonly model?: string;
++  readonly createdAt: string;
++  updatedAt: string;
++  activeTurnId: TurnId | undefined;
++  readonly items: Array<{ turnId: TurnId; itemId: string; itemType: string; title?: string }>;
++}
++
++/** A wire session event, normalized from `session.event`. */
++interface DshWireEvent {
++  readonly type: string;
++  readonly data: {
++    turn?: number;
++    reason?: { kind?: string; error?: { code?: string; message?: string } };
++    chunk?: { type?: string; text?: string };
++    message?: { content?: Array<{ type?: string; text?: string }> };
++    callId?: string;
++    name?: string;
++  };
++}
++
++/** One runtime subprocess plus the bookkeeping needed to share and reclaim it. */
++interface DshRuntimeEntry {
++  readonly runtime: DshRuntime;
++  /** Serially drains this runtime's notifications; interrupted on disposal. */
++  readonly notificationFiber: Fiber.Fiber<void>;
++  /** Live sessions pinned to this runtime; disposed once it reaches zero. */
++  refCount: number;
++}
++
++/** Preserve `DshRuntimeError`'s exit code / stderr tail — the useful diagnostic. */
++function describeRuntimeFailure(error: unknown): string {
++  if (error instanceof DshRuntimeError) {
++    const parts = [error.message];
++    if (error.exitCode !== null) parts.push(`exitCode=${error.exitCode}`);
++    if (error.stderrTail.length > 0) parts.push(`stderr: ${error.stderrTail}`);
++    return parts.join(" — ");
++  }
++  return error instanceof Error ? error.message : String(error);
++}
++
++export const makeDshAdapter = Effect.fn("makeDshAdapter")(function* (options: DshAdapterOptions) {
++  const runtimeEvents = yield* Queue.unbounded<ProviderRuntimeEvent>();
++  const sessions = new Map<ThreadId, DshSessionState>();
++  const runtimes = new Map<string, DshRuntimeEntry>();
++  /** In-flight `ensureRuntime` creations, so concurrent callers for one cwd share a spawn. */
++  const runtimeCreations = new Map<
++    string,
++    Deferred.Deferred<DshRuntimeEntry, ProviderAdapterProcessError | ProviderAdapterValidationError>
++  >();
++
++  const serverConfig = yield* ServerConfig;
++  const path = yield* Path.Path;
++  const fileSystem = yield* FileSystem.FileSystem;
++  // A T3-owned directory, never the workspace or the server's own cwd:
++  // `DshRuntimeLaunch.cwd` is set to the workspace so relative tool paths
++  // resolve there, so the session store needs its own explicit anchor.
++  const sessionRoot = path.join(
++    serverConfig.stateDir,
++    "provider-runtime",
++    "dsh",
++    options.instanceId,
++  );
++  yield* fileSystem.makeDirectory(sessionRoot, { recursive: true }).pipe(Effect.ignore);
++
++  const nowIso = Effect.map(DateTime.now, DateTime.formatIso);
++
++  /** Fresh wire session id, mirroring the SDK client's id shape. */
++  const mintWireSessionId = Effect.sync(
++    () => `session-${NodeCrypto.randomUUID().replaceAll("-", "")}`,
++  );
++
++  const runtimeForCwd = (cwd: string): DshRuntime | undefined => runtimes.get(cwd)?.runtime;
++
++  /** Spawn one runtime for `cwd` and start its serial notification drain. Never single-flighted itself — callers go through `ensureRuntime`. */
++  const createRuntimeEntry = Effect.fn("createDshRuntimeEntry")(function* (cwd: string) {
++    const cordisConfigPath = options.settings.cordisConfigPath.trim();
++    if (cordisConfigPath.length === 0) {
++      return yield* new ProviderAdapterValidationError({
++        provider: PROVIDER,
++        operation: "startSession",
++        issue: "cordisConfigPath is required to boot the DeepSeek Harness runtime.",
++      });
++    }
++    const notificationQueue = yield* Queue.unbounded<DshRuntimeNotification>();
++    const runtime = new DshRuntime({
++      command: options.settings.binaryPath,
++      args: [cordisConfigPath],
++      cwd,
++      env: {
++        ...options.environment,
++        DSH_SESSION_ROOT: options.environment?.DSH_SESSION_ROOT ?? sessionRoot,
++      },
++      initialize: {
++        cwd,
++        provider: options.settings.provider.trim() || "deepseek-official",
++        model: options.settings.model.trim() || "deepseek-v4-flash",
++      },
++    });
++    // Synchronous and outside any Effect fiber: just hand the notification to
++    // the queue. The serial drain fiber below is what actually runs
++    // `handleWireNotification`, so ordering is guaranteed by the queue, not
++    // by this callback racing `Effect.runPromise` calls against each other.
++    runtime.onNotification((notification) => {
++      Queue.offerUnsafe(notificationQueue, notification);
++    });
++    yield* Effect.tryPromise({
++      try: () => runtime.start(),
++      catch: (cause) =>
++        new ProviderAdapterProcessError({
++          provider: PROVIDER,
++          threadId: "<runtime>",
++          detail: `Failed to start the DeepSeek Harness runtime: ${describeRuntimeFailure(cause)}`,
++          cause,
++        }),
++    }).pipe(
++      // A failed `initialize` handshake (as opposed to a failed spawn) can
++      // leave the child process alive with nothing tracking it — make sure a
++      // start failure never leaks the subprocess.
++      Effect.tapError(() => Effect.promise(() => runtime.dispose()).pipe(Effect.ignore)),
++    );
++    // `handleWireNotification` cannot fail (its only effects are `DateTime.now`
++    // and `Queue.offer` against an unbounded queue), so the drain never needs
++    // an error branch — only interruption via `releaseRuntime`/`stopAll`.
++    const notificationFiber = yield* Stream.fromQueue(notificationQueue).pipe(
++      Stream.mapEffect(handleWireNotification),
++      Stream.runDrain,
++      Effect.forkChild,
++    );
++    return { runtime, notificationFiber, refCount: 0 } satisfies DshRuntimeEntry;
++  });
++
++  /** Fetch (or spawn) the runtime for `cwd`, adding one ref on the caller's behalf. */
++  const ensureRuntime = Effect.fn("ensureDshRuntime")(function* (cwd: string) {
++    const existing = runtimes.get(cwd);
++    if (existing !== undefined && !existing.runtime.isClosed) {
++      existing.refCount++;
++      return existing.runtime;
++    }
++    const inFlight = runtimeCreations.get(cwd);
++    if (inFlight !== undefined) {
++      const entry = yield* Deferred.await(inFlight);
++      entry.refCount++;
++      return entry.runtime;
++    }
++    const deferred = yield* Deferred.make<
++      DshRuntimeEntry,
++      ProviderAdapterProcessError | ProviderAdapterValidationError
++    >();
++    runtimeCreations.set(cwd, deferred);
++    const result = yield* createRuntimeEntry(cwd).pipe(Effect.exit);
++    runtimeCreations.delete(cwd);
++    if (result._tag === "Failure") {
++      yield* Deferred.failCause(deferred, result.cause);
++      return yield* Effect.failCause(result.cause);
++    }
++    const entry = result.value;
++    entry.refCount = 1;
++    runtimes.set(cwd, entry);
++    yield* Deferred.succeed(deferred, entry);
++    return entry.runtime;
++  });
++
++  /** Drop the caller's ref; disposes the runtime once it reaches zero. */
++  const releaseRuntime = Effect.fn("releaseDshRuntime")(function* (cwd: string) {
++    const entry = runtimes.get(cwd);
++    if (entry === undefined) return;
++    entry.refCount--;
++    if (entry.refCount > 0) return;
++    runtimes.delete(cwd);
++    yield* Fiber.interrupt(entry.notificationFiber);
++    yield* Effect.promise(() => entry.runtime.dispose()).pipe(Effect.ignore);
++  });
++
++  const sessionStateOrFail = (
++    threadId: ThreadId,
++  ): Effect.Effect<
++    DshSessionState,
++    ProviderAdapterSessionNotFoundError | ProviderAdapterSessionClosedError
++  > => {
++    const state = sessions.get(threadId);
++    if (state === undefined) {
++      return Effect.fail(new ProviderAdapterSessionNotFoundError({ provider: PROVIDER, threadId }));
++    }
++    if (state.status === "closed") {
++      return Effect.fail(new ProviderAdapterSessionClosedError({ provider: PROVIDER, threadId }));
++    }
++    return Effect.succeed(state);
++  };
++
++  const wireEventData = (notification: DshRuntimeNotification): DshWireEvent | undefined => {
++    if (notification.method !== "session.event") return undefined;
++    const event = notification.params.event as { type?: unknown; data?: unknown };
++    if (event === null || typeof event !== "object") return undefined;
++    if (typeof event.type !== "string") return undefined;
++    const data = (event.data ?? {}) as DshWireEvent["data"];
++    return { type: event.type, data };
++  };
++
++  const threadIdForWireSession = (wireSessionId: string): ThreadId | undefined => {
++    for (const [threadId, state] of sessions) {
++      if (state.wireSessionId === wireSessionId) return threadId;
++    }
++    return undefined;
++  };
++
++  /** Turn the raw `session.event` notification into canonical runtime events. */
++  const mapWireEvent = (
++    notification: DshRuntimeNotification,
++    createdAt: string,
++  ): ProviderRuntimeEvent[] => {
++    const wire = wireEventData(notification);
++    if (wire === undefined) return [];
++    const threadId = threadIdForWireSession(notification.params.sessionId);
++    if (threadId === undefined) return [];
++    const state = sessions.get(threadId);
++    if (state === undefined) return [];
++    const turnId = state.activeTurnId;
++    const base = {
++      eventId: EventId.make(NodeCrypto.randomUUID()),
++      provider: PROVIDER,
++      providerInstanceId: options.instanceId,
++      threadId,
++      createdAt,
++      ...(turnId === undefined ? {} : { turnId }),
++    };
++    switch (wire.type) {
++      case "turn/end": {
++        const kind = wire.data.reason?.kind ?? "completed";
++        const stateMap: Record<string, "completed" | "failed" | "interrupted" | "cancelled"> = {
++          completed: "completed",
++          aborted: "cancelled",
++          blocked: "interrupted",
++          error: "failed",
++        };
++        return [
++          {
++            ...base,
++            type: "turn.completed" as const,
++            payload: {
++              state: stateMap[kind] ?? "completed",
++              ...(kind === "max-tokens" || kind === "error" ? { stopReason: kind } : {}),
++              ...(wire.data.reason?.error?.message
++                ? { errorMessage: wire.data.reason.error.message }
++                : {}),
++            },
++          },
++        ];
++      }
++      case "assistant/chunk": {
++        if (wire.data.chunk?.type !== "text-delta") return [];
++        const text = wire.data.chunk.text ?? "";
++        if (text.length === 0) return [];
++        return [
++          {
++            ...base,
++            type: "content.delta" as const,
++            payload: { streamKind: "assistant_text" as const, delta: text },
++          },
++        ];
++      }
++      case "assistant/message": {
++        const events: ProviderRuntimeEvent[] = [];
++        for (const block of wire.data.message?.content ?? []) {
++          if (block.type !== "text" || (block.text ?? "").length === 0) continue;
++          events.push({
++            ...base,
++            type: "item.completed" as const,
++            payload: {
++              itemType: "assistant_message" as const,
++              status: "completed" as const,
++              title: "Assistant message",
++              detail: block.text,
++            },
++          });
++        }
++        return events;
++      }
++      case "tool/call": {
++        const itemId = wire.data.callId ?? NodeCrypto.randomUUID();
++        return [
++          {
++            ...base,
++            itemId: RuntimeItemId.make(itemId),
++            type: "item.started" as const,
++            payload: {
++              itemType: "dynamic_tool_call" as const,
++              status: "inProgress" as const,
++              ...(wire.data.name ? { title: wire.data.name } : {}),
++            },
++          },
++        ];
++      }
++      case "tool/result": {
++        const itemId = wire.data.callId ?? NodeCrypto.randomUUID();
++        return [
++          {
++            ...base,
++            itemId: RuntimeItemId.make(itemId),
++            type: "item.completed" as const,
++            payload: {
++              itemType: "dynamic_tool_call" as const,
++              status: "completed" as const,
++              ...(wire.data.name ? { title: wire.data.name } : {}),
++            },
++          },
++        ];
++      }
++      default:
++        return [];
++    }
++  };
++
++  const handleWireNotification = Effect.fn("handleDshWireNotification")(function* (
++    notification: DshRuntimeNotification,
++  ) {
++    const threadId = threadIdForWireSession(notification.params.sessionId);
++    if (threadId === undefined) return;
++    const state = sessions.get(threadId);
++    if (state === undefined) return;
++
++    if (notification.method === "session.status") {
++      if (state.status !== "closed") {
++        state.status = notification.params.status === "running" ? "running" : "ready";
++        state.updatedAt = yield* nowIso;
++      }
++      return;
++    }
++
++    const wire = wireEventData(notification);
++    if (wire === undefined) return;
++    if (
++      wire.type === "tool/call" ||
++      wire.type === "tool/result" ||
++      wire.type === "assistant/message"
++    ) {
++      const turnId = state.activeTurnId ?? TurnId.make(NodeCrypto.randomUUID());
++      const itemId = wire.data.callId ?? NodeCrypto.randomUUID();
++      state.items.push({
++        turnId,
++        itemId,
++        itemType: wire.type === "assistant/message" ? "assistant_message" : "dynamic_tool_call",
++        ...(wire.data.name ? { title: wire.data.name } : {}),
++      });
++    }
++    if (wire.type === "turn/end") {
++      state.activeTurnId = undefined;
++      state.status = "ready";
++      state.updatedAt = yield* nowIso;
++    }
++
++    const createdAt = yield* nowIso;
++    for (const event of mapWireEvent(notification, createdAt)) {
++      yield* Queue.offer(runtimeEvents, event);
++    }
++  });
++
++  const startSession: DshAdapterShape["startSession"] = (input) =>
++    Effect.gen(function* () {
++      if (input.provider !== undefined && input.provider !== PROVIDER) {
++        return yield* new ProviderAdapterValidationError({
++          provider: PROVIDER,
++          operation: "startSession",
++          issue: `Expected provider '${PROVIDER}' but received '${input.provider}'.`,
++        });
++      }
++      const existing = sessions.get(input.threadId);
++      if (existing !== undefined && existing.status !== "closed") {
++        yield* stopSessionInternal(input.threadId);
++      }
++      const cwd = input.cwd ?? process.cwd();
++      const runtime = yield* ensureRuntime(cwd);
++      if (runtime.isClosed) {
++        return yield* new ProviderAdapterProcessError({
++          provider: PROVIDER,
++          threadId: input.threadId,
++          detail: "The DeepSeek Harness runtime is closed.",
++        });
++      }
++      const wireSessionId = yield* mintWireSessionId;
++      const createdAt = yield* nowIso;
++      const state: DshSessionState = {
++        threadId: input.threadId,
++        wireSessionId,
++        status: "ready",
++        cwd,
++        ...(input.modelSelection?.model ? { model: input.modelSelection.model } : {}),
++        createdAt,
++        updatedAt: createdAt,
++        activeTurnId: undefined,
++        items: [],
++      };
++      sessions.set(input.threadId, state);
++      yield* Queue.offer(runtimeEvents, {
++        eventId: EventId.make(NodeCrypto.randomUUID()),
++        provider: PROVIDER,
++        providerInstanceId: options.instanceId,
++        threadId: input.threadId,
++        createdAt,
++        type: "thread.started" as const,
++        payload: { providerThreadId: wireSessionId },
++      });
++      return {
++        provider: PROVIDER,
++        providerInstanceId: options.instanceId,
++        status: "ready" as const,
++        runtimeMode: input.runtimeMode,
++        cwd,
++        ...(state.model === undefined ? {} : { model: state.model }),
++        threadId: input.threadId,
++        createdAt,
++        updatedAt: createdAt,
++      } satisfies ProviderSession;
++    });
++
++  const sendTurn: DshAdapterShape["sendTurn"] = (input) =>
++    Effect.gen(function* () {
++      const state = yield* sessionStateOrFail(input.threadId);
++      if ((input.attachments?.length ?? 0) > 0) {
++        return yield* new ProviderAdapterValidationError({
++          provider: PROVIDER,
++          operation: "sendTurn",
++          issue: "Attachments are not supported on the DeepSeek Harness wire.",
++        });
++      }
++      const runtime = runtimeForCwd(state.cwd);
++      if (runtime === undefined || runtime.isClosed) {
++        return yield* new ProviderAdapterProcessError({
++          provider: PROVIDER,
++          threadId: input.threadId,
++          detail: "The DeepSeek Harness runtime is not running.",
++        });
++      }
++      const turnId = TurnId.make(NodeCrypto.randomUUID());
++      state.activeTurnId = turnId;
++      state.status = "running";
++      state.updatedAt = yield* nowIso;
++      const text = input.input ?? "";
++      // Publish the turn start BEFORE the prompt round-trip: the wire's own
++      // turn/end (and any streaming events) arrives while `runtime.prompt`
++      // is pending, and consumers must observe started → deltas → completed
++      // in queue order.
++      yield* Queue.offer(runtimeEvents, {
++        eventId: EventId.make(NodeCrypto.randomUUID()),
++        provider: PROVIDER,
++        providerInstanceId: options.instanceId,
++        threadId: input.threadId,
++        createdAt: yield* nowIso,
++        turnId,
++        type: "turn.started" as const,
++        payload: {},
++      });
++      yield* Effect.tryPromise({
++        try: () => runtime.prompt(state.wireSessionId, [{ type: "text", text }]),
++        catch: (cause) => {
++          state.activeTurnId = undefined;
++          state.status = "error";
++          return new ProviderAdapterProcessError({
++            provider: PROVIDER,
++            threadId: input.threadId,
++            detail: describeRuntimeFailure(cause),
++            cause,
++          });
++        },
++      });
++      return { threadId: input.threadId, turnId } satisfies ProviderTurnStartResult;
++    });
++
++  const interruptTurn: DshAdapterShape["interruptTurn"] = (threadId) =>
++    Effect.gen(function* () {
++      const state = yield* sessionStateOrFail(threadId);
++      const runtime = runtimeForCwd(state.cwd);
++      if (runtime === undefined || runtime.isClosed) return;
++      yield* Effect.tryPromise({
++        try: () => runtime.cancelSession(state.wireSessionId),
++        // `session/cancel` postdates the first SDK runtimes, so a runtime older
++        // than the method answers `method not found` rather than cancelling.
++        // That is a capability gap, not a failed cancellation — report it as
++        // one, so the message names the remedy instead of leaking a JSON-RPC
++        // error object. `stopSession` needs no such branch: it already falls
++        // back to local teardown when `session/close` is unavailable.
++        catch: (cause) =>
++          isMethodNotFound(cause)
++            ? new ProviderAdapterValidationError({
++                provider: PROVIDER,
++                operation: "interruptTurn",
++                issue:
++                  "This DeepSeek Harness runtime does not serve `session/cancel`. Update the runtime to a build that implements it, or stop the session instead.",
++              })
++            : new ProviderAdapterProcessError({
++                provider: PROVIDER,
++                threadId,
++                detail: describeRuntimeFailure(cause),
++                cause,
++              }),
++      });
++    });
++
++  const stopSessionInternal = (
++    threadId: ThreadId,
++  ): Effect.Effect<void, ProviderAdapterProcessError> =>
++    Effect.gen(function* () {
++      const state = sessions.get(threadId);
++      if (state === undefined) return;
++      state.status = "closed";
++      state.updatedAt = yield* nowIso;
++      const runtime = runtimeForCwd(state.cwd);
++      if (runtime !== undefined && !runtime.isClosed) {
++        yield* Effect.promise(() =>
++          runtime.closeSession(state.wireSessionId).then(() => undefined),
++        ).pipe(Effect.ignore);
++      }
++      sessions.delete(threadId);
++      yield* releaseRuntime(state.cwd);
++    });
++
++  const stopSession: DshAdapterShape["stopSession"] = (threadId) =>
++    Effect.gen(function* () {
++      yield* sessionStateOrFail(threadId);
++      yield* stopSessionInternal(threadId);
++    });
++
++  const respondToRequest: DshAdapterShape["respondToRequest"] = () =>
++    Effect.fail(
++      new ProviderAdapterValidationError({
++        provider: PROVIDER,
++        operation: "respondToRequest",
++        issue:
++          "Approval answers are not on the DeepSeek Harness SDK wire; configure the policy in the runtime cordis.yml.",
++      }),
++    );
++
++  const respondToUserInput: DshAdapterShape["respondToUserInput"] = () =>
++    Effect.fail(
++      new ProviderAdapterValidationError({
++        provider: PROVIDER,
++        operation: "respondToUserInput",
++        issue: "Structured user-input answers are not on the DeepSeek Harness SDK wire.",
++      }),
++    );
++
++  const listSessions = (): Effect.Effect<ReadonlyArray<ProviderSession>> =>
++    Effect.sync(() => {
++      const out: ProviderSession[] = [];
++      for (const state of sessions.values()) {
++        out.push({
++          provider: PROVIDER,
++          providerInstanceId: options.instanceId,
++          status: state.status,
++          runtimeMode: "auto",
++          cwd: state.cwd,
++          ...(state.model === undefined ? {} : { model: state.model }),
++          threadId: state.threadId,
++          createdAt: state.createdAt,
++          updatedAt: state.updatedAt,
++        });
++      }
++      return out;
++    });
++
++  const hasSession = (threadId: ThreadId): Effect.Effect<boolean> =>
++    Effect.sync(() => sessions.has(threadId));
++
++  const readThread: DshAdapterShape["readThread"] = (threadId) =>
++    Effect.gen(function* () {
++      const state = yield* sessionStateOrFail(threadId);
++      const byTurn = new Map<string, { id: TurnId; items: unknown[] }>();
++      for (const item of state.items) {
++        const key = item.turnId;
++        let turn = byTurn.get(key);
++        if (turn === undefined) {
++          turn = { id: item.turnId, items: [] };
++          byTurn.set(key, turn);
++        }
++        turn.items.push({
++          itemId: item.itemId,
++          itemType: item.itemType,
++          ...(item.title === undefined ? {} : { title: item.title }),
++        });
++      }
++      return {
++        threadId,
++        turns: [...byTurn.values()],
++      } satisfies ProviderThreadSnapshot;
++    });
++
++  const rollbackThread: DshAdapterShape["rollbackThread"] = () =>
++    Effect.fail(
++      new ProviderAdapterValidationError({
++        provider: PROVIDER,
++        operation: "rollbackThread",
++        issue: "Thread rollback is not on the DeepSeek Harness SDK wire.",
++      }),
++    );
++
++  const stopAll: DshAdapterShape["stopAll"] = () =>
++    Effect.gen(function* () {
++      for (const threadId of sessions.keys()) {
++        yield* stopSessionInternal(threadId);
++      }
++      // Sessions above release their own refs, which disposes most runtimes
++      // already. Let any creation still racing settle before the sweep below,
++      // so a runtime that finishes spawning after the last session closed
++      // doesn't leak past `stopAll`.
++      for (const deferred of runtimeCreations.values()) {
++        yield* Deferred.await(deferred).pipe(Effect.ignore);
++      }
++      for (const entry of runtimes.values()) {
++        yield* Fiber.interrupt(entry.notificationFiber).pipe(Effect.ignore);
++        yield* Effect.promise(() => entry.runtime.dispose()).pipe(Effect.ignore);
++      }
++      runtimes.clear();
++    });
++
++  return {
++    provider: PROVIDER,
++    capabilities: {
++      sessionModelSwitch: "unsupported" as const,
++    },
++    startSession,
++    sendTurn,
++    interruptTurn,
++    respondToRequest,
++    respondToUserInput,
++    stopSession,
++    listSessions,
++    hasSession,
++    readThread,
++    rollbackThread,
++    stopAll,
++    get streamEvents() {
++      return Stream.fromQueue(runtimeEvents);
++    },
++  } satisfies DshAdapterShape;
++});
+diff --git a/apps/server/src/provider/Layers/DshProvider.ts b/apps/server/src/provider/Layers/DshProvider.ts
+new file mode 100644
+index 000000000..1ddfdb9c0
+--- /dev/null
++++ b/apps/server/src/provider/Layers/DshProvider.ts
+@@ -0,0 +1,193 @@
++/**
++ * DshProvider — snapshot and health probe for the DeepSeek Harness provider.
++ *
++ * The probe runs `dsh --version` through the CLI path and treats any launch
++ * of the SDK runtime binary (which prints its usage contract when invoked
++ * without a config) as installation evidence. There is no account/auth
++ * concept on the wire — credentials belong to the runtime's own environment —
++ * so auth always reports `unknown`.
++ *
++ * @module provider/Layers/DshProvider
++ */
++
++import type { DshSettings, ModelCapabilities, ServerProviderModel } from "@t3tools/contracts";
++import { createModelCapabilities } from "@t3tools/shared/model";
++import * as DateTime from "effect/DateTime";
++import * as Effect from "effect/Effect";
++import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
++
++import { collectStreamAsString } from "../providerSnapshot.ts";
++import {
++  buildServerProvider,
++  parseGenericCliVersion,
++  providerModelsFromSettings,
++  type ServerProviderDraft,
++} from "../providerSnapshot.ts";
++
++const DSH_PRESENTATION = {
++  displayName: "DeepSeek Harness",
++  showInteractionModeToggle: false,
++} as const;
++
++const EMPTY_CAPABILITIES: ModelCapabilities = createModelCapabilities({
++  optionDescriptors: [],
++});
++
++/**
++ * The models the DeepSeek adapter ships routes for. The wire carries no model
++ * catalog — the runtime accepts whatever model name a session names — so this
++ * list is the shipped default rather than a probe result, and a deployment
++ * running other names adds them as custom models.
++ */
++const DSH_BUILT_IN_MODELS: ReadonlyArray<ServerProviderModel> = [
++  {
++    slug: "deepseek-v4-pro",
++    name: "DeepSeek V4 Pro",
++    isCustom: false,
++    capabilities: EMPTY_CAPABILITIES,
++  },
++  {
++    slug: "deepseek-v4-flash",
++    name: "DeepSeek V4 Flash",
++    isCustom: false,
++    capabilities: EMPTY_CAPABILITIES,
++  },
++];
++
++interface DshProbeResult {
++  readonly stdout: string;
++  readonly stderr: string;
++  readonly code: number;
++}
++
++/** Run one bounded command and collect its streams. Requires `ChildProcessSpawner`. */
++const runProbe = (binaryPath: string, args: ReadonlyArray<string>) =>
++  Effect.gen(function* () {
++    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
++    const child = yield* spawner.spawn(
++      ChildProcess.make(binaryPath, [...args], { extendEnv: true }),
++    );
++    const [stdout, stderr, code] = yield* Effect.all(
++      [collectStreamAsString(child.stdout), collectStreamAsString(child.stderr), child.exitCode],
++      { concurrency: "unbounded" },
++    );
++    return { stdout, stderr, code: Number(code) } satisfies DshProbeResult;
++  }).pipe(Effect.scoped);
++
++export const makePendingDshProvider = (settings: DshSettings): Effect.Effect<ServerProviderDraft> =>
++  Effect.gen(function* () {
++    const checkedAt = yield* Effect.map(DateTime.now, DateTime.formatIso);
++    const models = providerModelsFromSettings(
++      DSH_BUILT_IN_MODELS,
++      settings.customModels,
++      EMPTY_CAPABILITIES,
++    );
++    if (!settings.enabled) {
++      return buildServerProvider({
++        presentation: DSH_PRESENTATION,
++        enabled: false,
++        checkedAt,
++        models,
++        probe: {
++          installed: false,
++          version: null,
++          status: "warning",
++          auth: { status: "unknown" },
++          message: "DeepSeek Harness is disabled in T3 Code settings.",
++        },
++      });
++    }
++    return buildServerProvider({
++      presentation: DSH_PRESENTATION,
++      enabled: true,
++      checkedAt,
++      models,
++      probe: {
++        installed: false,
++        version: null,
++        status: "warning",
++        auth: { status: "unknown" },
++        message: "DeepSeek Harness provider status has not been checked in this session yet.",
++      },
++    });
++  });
++
++export const checkDshProviderStatus = (
++  settings: DshSettings,
++): Effect.Effect<ServerProviderDraft, never, ChildProcessSpawner.ChildProcessSpawner> =>
++  Effect.gen(function* () {
++    const checkedAt = DateTime.formatIso(yield* DateTime.now);
++    const customModels = settings.customModels;
++    const models = providerModelsFromSettings(
++      DSH_BUILT_IN_MODELS,
++      customModels,
++      EMPTY_CAPABILITIES,
++    );
++
++    if (!settings.enabled) {
++      return buildServerProvider({
++        presentation: DSH_PRESENTATION,
++        enabled: false,
++        checkedAt,
++        models,
++        probe: {
++          installed: false,
++          version: null,
++          status: "warning",
++          auth: { status: "unknown" },
++          message: "DeepSeek Harness is disabled in T3 Code settings.",
++        },
++      });
++    }
++
++    // CLI version probe: `dsh --version`.
++    let version: string | null = null;
++    const versionExit = yield* Effect.exit(runProbe(settings.cliPath, ["--version"]));
++    if (versionExit._tag === "Success") {
++      version = parseGenericCliVersion(versionExit.value.stdout) ?? null;
++    }
++
++    // Runtime probe: launching the runtime without a config prints its usage
++    // contract (non-zero exit). Any launch is evidence the binary exists.
++    const runtimeExit = yield* Effect.exit(runProbe(settings.binaryPath, []));
++    if (runtimeExit._tag === "Failure") {
++      const detail =
++        runtimeExit.cause instanceof Error ? runtimeExit.cause.message : String(runtimeExit.cause);
++      const lower = detail.toLowerCase();
++      const installed = !(lower.includes("enoent") || lower.includes("notfound"));
++      return buildServerProvider({
++        presentation: DSH_PRESENTATION,
++        enabled: true,
++        checkedAt,
++        models,
++        probe: {
++          installed,
++          version,
++          status: installed ? "warning" : "error",
++          auth: { status: "unknown" },
++          message: installed
++            ? `DeepSeek Harness runtime probe failed: ${detail}`
++            : "DeepSeek Harness runtime (`dsh-jsonrpc-agent`) is not installed or not on PATH.",
++        },
++      });
++    }
++
++    return buildServerProvider({
++      presentation: DSH_PRESENTATION,
++      enabled: true,
++      checkedAt,
++      models,
++      probe: {
++        installed: true,
++        version,
++        status: "ready",
++        auth: { status: "unknown" },
++        ...(settings.cordisConfigPath.trim().length === 0
++          ? {
++              message:
++                "Runtime found. Configure the cordis config path in settings to run sessions.",
++            }
++          : {}),
++      },
++    });
++  });
+diff --git a/apps/server/src/provider/Layers/DshRuntime.ts b/apps/server/src/provider/Layers/DshRuntime.ts
+new file mode 100644
+index 000000000..7a663194d
+--- /dev/null
++++ b/apps/server/src/provider/Layers/DshRuntime.ts
+@@ -0,0 +1,357 @@
++// @effect-diagnostics nodeBuiltinImport:off
++// @effect-diagnostics globalTimers:off
++/**
++ * DshRuntime — minimal DeepSeek Harness SDK wire client for T3 Code.
++ *
++ * Speaks the `@deepseek-ai/dsh-sdk` newline-delimited JSON-RPC protocol over a
++ * spawned runtime subprocess (`dsh-jsonrpc-agent <cordis.yml>`): `initialize`,
++ * `session/prompt`, `session/cancel`, `session/close`, `shutdown` requests plus
++ * `session.event` / `session.status` notifications. Self-contained (plain
++ * Node, no harness imports) because the published SDK client does not carry
++ * the cancel/close methods yet; the wire is the contract.
++ *
++ * Lifecycle: `start()` spawns lazily and runs the handshake; `dispose()` walks
++ * a stdin-EOF → SIGTERM → SIGKILL ladder. Notification delivery runs in the
++ * caller-registered callback; a runtime death fails every pending request and
++ * closes the client permanently.
++ *
++ * @module provider/Layers/DshRuntime
++ */
++
++import * as NodeChildProcess from "node:child_process";
++import * as NodeReadline from "node:readline";
++
++export interface DshRuntimeInitialize {
++  /** Workspace cwd recorded on every runtime-created session (wire-level). */
++  readonly cwd: string;
++  /** Provider route every SDK-created agent runs on. */
++  readonly provider: string;
++  /** Model name every SDK-created agent runs on. */
++  readonly model: string;
++  /** Optional output-token cap for SDK-created agents. */
++  readonly maxTokens?: number;
++}
++
++export interface DshRuntimeLaunch {
++  readonly command: string;
++  readonly args: readonly string[];
++  readonly cwd?: string;
++  readonly env?: NodeJS.ProcessEnv;
++  readonly initialize: DshRuntimeInitialize;
++  readonly requestTimeoutMs?: number;
++}
++
++export interface DshSessionEventNotification {
++  readonly sessionId: string;
++  readonly event: unknown;
++}
++
++export interface DshSessionStatusNotification {
++  readonly sessionId: string;
++  readonly status: "idle" | "running";
++}
++
++export interface DshPromptResult {
++  readonly messageId: string;
++}
++
++export interface DshCancelResult {
++  readonly cancelled: boolean;
++}
++
++export interface DshCloseResult {
++  readonly closed: boolean;
++}
++
++export type DshRuntimeNotification =
++  | { readonly method: "session.event"; readonly params: DshSessionEventNotification }
++  | { readonly method: "session.status"; readonly params: DshSessionStatusNotification };
++
++interface PendingRequest {
++  readonly method: string;
++  readonly resolve: (value: unknown) => void;
++  readonly reject: (error: Error) => void;
++  readonly timer: NodeJS.Timeout;
++}
++
++const STDERR_TAIL_LIMIT = 200;
++const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
++
++export class DshRuntimeError extends Error {
++  readonly exitCode: number | null;
++  readonly stderrTail: string;
++
++  constructor(message: string, exitCode: number | null, stderrTail: string) {
++    super(message);
++    this.name = "DshRuntimeError";
++    this.exitCode = exitCode;
++    this.stderrTail = stderrTail;
++  }
++}
++
++/** JSON-RPC 2.0 §5.1: the method does not exist on the peer. */
++const JSON_RPC_METHOD_NOT_FOUND = -32601;
++
++/**
++ * One JSON-RPC error response. The `code` is preserved because a runtime that
++ * predates a wire method answers `method not found` rather than failing the
++ * operation — callers distinguish "this runtime cannot do that" from "that
++ * failed", which a flattened message would lose.
++ */
++export class DshRuntimeRequestError extends Error {
++  readonly code: number | undefined;
++  readonly method: string;
++
++  constructor(method: string, error: unknown) {
++    super(`DeepSeek Harness runtime error on ${method}: ${JSON.stringify(error)}`);
++    this.name = "DshRuntimeRequestError";
++    this.method = method;
++    this.code = isRecord(error) && typeof error.code === "number" ? error.code : undefined;
++  }
++}
++
++/** Whether the runtime reported that it does not implement the called method. */
++export function isMethodNotFound(cause: unknown): boolean {
++  return cause instanceof DshRuntimeRequestError && cause.code === JSON_RPC_METHOD_NOT_FOUND;
++}
++
++/**
++ * One runtime subprocess and its wire session. Not Effect-aware on purpose:
++ * the adapter owns all Effect plumbing; this class only owns the transport.
++ */
++export class DshRuntime {
++  private child: NodeChildProcess.ChildProcessWithoutNullStreams | undefined;
++  private reader: NodeReadline.Interface | undefined;
++  private nextId = 1;
++  private readonly pending = new Map<number, PendingRequest>();
++  private readonly stderrTail: string[] = [];
++  private notificationCb: ((notification: DshRuntimeNotification) => void) | undefined;
++  private exitCode: number | null = null;
++  private closed = false;
++  private disposing = false;
++
++  private readonly launch: DshRuntimeLaunch;
++
++  constructor(launch: DshRuntimeLaunch) {
++    this.launch = launch;
++  }
++
++  get isClosed(): boolean {
++    return this.closed;
++  }
++
++  /** Last-known stderr lines, for error context. */
++  stderrTailText(): string {
++    return this.stderrTail.join("\n");
++  }
++
++  /** Register the notification sink (one per runtime). */
++  onNotification(cb: (notification: DshRuntimeNotification) => void): void {
++    this.notificationCb = cb;
++  }
++
++  /** Spawn the runtime and run the `initialize` handshake. Idempotent. */
++  async start(): Promise<void> {
++    if (this.child !== undefined || this.closed) return;
++    const { command, args, cwd, env } = this.launch;
++    let child: NodeChildProcess.ChildProcessWithoutNullStreams;
++    try {
++      child = NodeChildProcess.spawn(command, [...args], {
++        cwd,
++        env: env === undefined ? process.env : { ...process.env, ...env },
++        stdio: ["pipe", "pipe", "pipe"],
++      });
++    } catch (error) {
++      this.closed = true;
++      throw new DshRuntimeError(
++        `failed to spawn DeepSeek Harness runtime "${command}": ${errorMessage(error)}`,
++        null,
++        "",
++      );
++    }
++    this.child = child;
++
++    this.reader = NodeReadline.createInterface({ input: child.stdout });
++    this.reader.on("line", (line) => this.handleLine(line));
++    child.stderr.on("data", (chunk: Buffer) => {
++      for (const piece of chunk.toString("utf8").split("\n")) {
++        if (piece.length === 0) continue;
++        this.stderrTail.push(piece);
++        if (this.stderrTail.length > STDERR_TAIL_LIMIT) this.stderrTail.shift();
++      }
++    });
++    child.on("error", (error) => this.failAll(this.transportError(error)));
++    child.on("exit", (code) => {
++      this.exitCode = code;
++      this.closed = true;
++      this.failAll(
++        this.transportError(
++          new Error(`DeepSeek Harness runtime exited with code ${code ?? "unknown"}`),
++        ),
++      );
++    });
++
++    await this.request("initialize", { ...this.launch.initialize });
++  }
++
++  /** Send one JSON-RPC request and await its result. */
++  request(method: string, params?: object, timeoutMs?: number): Promise<unknown> {
++    if (this.child === undefined) {
++      return this.start().then(() => this.request(method, params, timeoutMs));
++    }
++    if (this.closed) {
++      return Promise.reject(
++        this.transportError(new Error("DeepSeek Harness runtime is not running")),
++      );
++    }
++    const id = this.nextId++;
++    const frame =
++      params === undefined
++        ? { jsonrpc: "2.0", id, method }
++        : { jsonrpc: "2.0", id, method, params };
++    return new Promise<unknown>((resolve, reject) => {
++      const timer = setTimeout(
++        () => {
++          this.pending.delete(id);
++          reject(
++            new Error(
++              `${method} timed out after ${timeoutMs ?? this.launch.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS}ms`,
++            ),
++          );
++        },
++        timeoutMs ?? this.launch.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
++      );
++      this.pending.set(id, { method, resolve, reject, timer });
++      this.child?.stdin.write(`${JSON.stringify(frame)}\n`, (error) => {
++        if (error === null || error === undefined) return;
++        const entry = this.pending.get(id);
++        if (entry === undefined) return;
++        clearTimeout(entry.timer);
++        this.pending.delete(id);
++        reject(error);
++      });
++    });
++  }
++
++  /** Queue one prompt and return its durable message id. */
++  async prompt(sessionId: string, contentBlocks: readonly unknown[]): Promise<DshPromptResult> {
++    const result = await this.request("session/prompt", { sessionId, contentBlocks });
++    if (!isRecord(result) || typeof result.messageId !== "string") {
++      throw new Error(`session/prompt returned no message id: ${JSON.stringify(result)}`);
++    }
++    return { messageId: result.messageId };
++  }
++
++  /** Cancel one session's active work. */
++  async cancelSession(sessionId: string): Promise<DshCancelResult> {
++    const result = await this.request("session/cancel", { sessionId });
++    if (!isRecord(result) || typeof result.cancelled !== "boolean") {
++      throw new Error(`session/cancel returned no settlement: ${JSON.stringify(result)}`);
++    }
++    return { cancelled: result.cancelled };
++  }
++
++  /** Close one session and dispose its live agent. */
++  async closeSession(sessionId: string): Promise<DshCloseResult> {
++    const result = await this.request("session/close", { sessionId });
++    if (!isRecord(result) || typeof result.closed !== "boolean") {
++      throw new Error(`session/close returned no settlement: ${JSON.stringify(result)}`);
++    }
++    return { closed: result.closed };
++  }
++
++  /** Cooperative `shutdown` request, then the dispose ladder. Idempotent. */
++  async dispose(): Promise<void> {
++    if (this.disposing) return;
++    this.disposing = true;
++    if (this.child !== undefined && !this.closed) {
++      try {
++        await this.request("shutdown", undefined, 1_000);
++      } catch {
++        // The ladder below reaps the process regardless.
++      }
++    }
++    await this.killLadder();
++    this.reader?.close();
++    this.reader = undefined;
++    this.child = undefined;
++    this.closed = true;
++    this.disposing = false;
++  }
++
++  private handleLine(line: string): void {
++    if (line.trim().length === 0) return;
++    let frame: {
++      id?: number;
++      method?: string;
++      params?: unknown;
++      result?: unknown;
++      error?: unknown;
++    };
++    try {
++      frame = JSON.parse(line) as typeof frame;
++    } catch {
++      return; // Malformed frames are ignored, mirroring the wire transport.
++    }
++    if (frame.method !== undefined && frame.id === undefined) {
++      if (
++        (frame.method === "session.event" || frame.method === "session.status") &&
++        isRecord(frame.params)
++      ) {
++        this.notificationCb?.({
++          method: frame.method,
++          params: frame.params as unknown as DshSessionEventNotification &
++            DshSessionStatusNotification,
++        });
++      }
++      return;
++    }
++    if (frame.id === undefined) return;
++    const entry = this.pending.get(frame.id);
++    if (entry === undefined) return;
++    clearTimeout(entry.timer);
++    this.pending.delete(frame.id);
++    if (frame.error !== undefined) {
++      entry.reject(new DshRuntimeRequestError(entry.method, frame.error));
++      return;
++    }
++    entry.resolve(frame.result);
++  }
++
++  private failAll(error: Error): void {
++    for (const [, entry] of this.pending) {
++      clearTimeout(entry.timer);
++      entry.reject(error);
++    }
++    this.pending.clear();
++  }
++
++  private transportError(cause: Error): DshRuntimeError {
++    return new DshRuntimeError(cause.message, this.exitCode, this.stderrTail.join("\n"));
++  }
++
++  private async killLadder(): Promise<void> {
++    const child = this.child;
++    if (child === undefined || child.exitCode !== null || child.killed) return;
++    child.stdin.end();
++    await settleGrace(1_000);
++    if (child.exitCode !== null) return;
++    child.kill("SIGTERM");
++    await settleGrace(2_000);
++    if (child.exitCode !== null) return;
++    child.kill("SIGKILL");
++    await settleGrace(1_000);
++  }
++}
++
++function isRecord(value: unknown): value is Record<string, unknown> {
++  return typeof value === "object" && value !== null;
++}
++
++function errorMessage(error: unknown): string {
++  return error instanceof Error ? error.message : String(error);
++}
++
++function settleGrace(ms: number): Promise<void> {
++  return new Promise((resolve) => setTimeout(resolve, ms));
++}
+diff --git a/apps/server/src/provider/Layers/fake-dsh-runtime.ts b/apps/server/src/provider/Layers/fake-dsh-runtime.ts
+new file mode 100644
+index 000000000..f860d746b
+--- /dev/null
++++ b/apps/server/src/provider/Layers/fake-dsh-runtime.ts
+@@ -0,0 +1,125 @@
++#!/usr/bin/env node
++/**
++ * Scripted stand-in for the DeepSeek Harness SDK runtime, driven entirely by
++ * env vars — no model, no network, no harness imports. Speaks the runtime's
++ * newline-delimited JSON-RPC protocol on stdio: answers `initialize`,
++ * `session/prompt` (scripted `session.event` stream + `session.status`
++ * transitions), `session/cancel`, `session/close`, and `shutdown`.
++ *
++ * Script vocabulary (all optional):
++ * - `FAKE_TEXT`: assistant text for each turn (default `hello from fake runtime`).
++ * - `FAKE_CANCEL_RESULT`: `session/cancel` settlement (default `true`).
++ * - `FAKE_CLOSE_RESULT`: `session/close` settlement (default `true`).
++ * - `FAKE_HANG_PROMPT`: never answer `session/prompt` (cancel probe).
++ * - `FAKE_PROMPT_ERROR`: answer `session/prompt` with a JSON-RPC error
++ *   instead of a result (typed-failure regression probe).
++ * - `FAKE_NO_CANCEL`: answer `session/cancel` with JSON-RPC `method not found`,
++ *   standing in for a runtime that predates the method.
++ */
++
++import * as NodeReadline from "node:readline";
++
++const env = process.env;
++
++function write(message: object): void {
++  process.stdout.write(`${JSON.stringify(message)}\n`);
++}
++
++function notify(method: string, params: object): void {
++  write({ jsonrpc: "2.0", method, params });
++}
++
++let seq = 0;
++function event(sessionId: string, type: string, data: object): void {
++  notify("session.event", { sessionId, event: { type, seq: seq++, time: 0, data } });
++}
++
++function runTurn(sessionId: string): void {
++  const text = env.FAKE_TEXT ?? "hello from fake runtime";
++  event(sessionId, "turn/start", { turn: 0 });
++  event(sessionId, "assistant/chunk", {
++    turn: 0,
++    step: 0,
++    chunk: { type: "text-delta", index: 0, text },
++  });
++  event(sessionId, "assistant/message", {
++    turn: 0,
++    step: 0,
++    message: {
++      id: `fake-assistant-${seq}`,
++      role: "assistant",
++      content: [{ type: "text", text }],
++      source: { kind: "model", provider: "fake", model: "fake" },
++    },
++  });
++  event(sessionId, "turn/end", { turn: 0, reason: { kind: "completed" } });
++}
++
++const lines = NodeReadline.createInterface({ input: process.stdin });
++lines.on("line", (line) => {
++  if (line.trim().length === 0) return;
++  const frame = JSON.parse(line) as {
++    id?: number;
++    method?: string;
++    params?: Record<string, unknown>;
++  };
++  if (frame.method === undefined || frame.id === undefined) return;
++  const respond = (result: object): void => {
++    write({ jsonrpc: "2.0", id: frame.id, result });
++  };
++  const sessionId = typeof frame.params?.sessionId === "string" ? frame.params.sessionId : "";
++  switch (frame.method) {
++    case "initialize":
++      respond({ serverInfo: { name: "deepseek-harness-sdk-runtime", version: "0.0.1" } });
++      return;
++    case "session/prompt": {
++      if (env.FAKE_HANG_PROMPT !== undefined) return;
++      if (env.FAKE_PROMPT_ERROR !== undefined) {
++        write({
++          jsonrpc: "2.0",
++          id: frame.id,
++          error: { code: -32000, message: env.FAKE_PROMPT_ERROR },
++        });
++        return;
++      }
++      notify("session.status", { sessionId, status: "running" });
++      runTurn(sessionId);
++      notify("session.status", { sessionId, status: "idle" });
++      respond({ messageId: `fake-user-${seq}` });
++      return;
++    }
++    case "session/cancel":
++      if (env.FAKE_NO_CANCEL !== undefined) {
++        write({
++          jsonrpc: "2.0",
++          id: frame.id,
++          error: { code: -32601, message: "method not found: session/cancel" },
++        });
++        return;
++      }
++      notify("session.status", { sessionId, status: "idle" });
++      event(sessionId, "turn/end", {
++        turn: 0,
++        reason: { kind: "aborted", reason: { kind: "user" } },
++      });
++      respond({
++        cancelled: env.FAKE_CANCEL_RESULT === undefined ? true : env.FAKE_CANCEL_RESULT === "true",
++      });
++      return;
++    case "session/close":
++      respond({
++        closed: env.FAKE_CLOSE_RESULT === undefined ? true : env.FAKE_CLOSE_RESULT === "true",
++      });
++      return;
++    case "shutdown":
++      respond({});
++      setImmediate(() => process.exit(0));
++      return;
++    default:
++      write({
++        jsonrpc: "2.0",
++        id: frame.id,
++        error: { code: -32603, message: `unknown method: ${frame.method}` },
++      });
++  }
++});
+diff --git a/apps/server/src/provider/builtInDrivers.ts b/apps/server/src/provider/builtInDrivers.ts
+index 791a96e1d..4759a0f39 100644
+--- a/apps/server/src/provider/builtInDrivers.ts
++++ b/apps/server/src/provider/builtInDrivers.ts
+@@ -25,6 +25,7 @@ import { CodexDriver, type CodexDriverEnv } from "./Drivers/CodexDriver.ts";
+ import { CursorDriver, type CursorDriverEnv } from "./Drivers/CursorDriver.ts";
+ import { GrokDriver, type GrokDriverEnv } from "./Drivers/GrokDriver.ts";
+ import { OpenCodeDriver, type OpenCodeDriverEnv } from "./Drivers/OpenCodeDriver.ts";
++import { DshDriver, type DshDriverEnv } from "./Drivers/DshDriver.ts";
+ import type { AnyProviderDriver } from "./ProviderDriver.ts";
+ 
+ /**
+@@ -37,7 +38,8 @@ export type BuiltInDriversEnv =
+   | CodexDriverEnv
+   | CursorDriverEnv
+   | GrokDriverEnv
+-  | OpenCodeDriverEnv;
++  | OpenCodeDriverEnv
++  | DshDriverEnv;
+ 
+ /**
+  * Ordered list of built-in drivers. Order matters only for tie-breaking in
+@@ -50,4 +52,5 @@ export const BUILT_IN_DRIVERS: ReadonlyArray<AnyProviderDriver<BuiltInDriversEnv
+   CursorDriver,
+   GrokDriver,
+   OpenCodeDriver,
++  DshDriver,
+ ];
+diff --git a/apps/server/src/textGeneration/DshTextGeneration.ts b/apps/server/src/textGeneration/DshTextGeneration.ts
+new file mode 100644
+index 000000000..1bcf39474
+--- /dev/null
++++ b/apps/server/src/textGeneration/DshTextGeneration.ts
+@@ -0,0 +1,196 @@
++// @effect-diagnostics preferSchemaOverJson:off
++/**
++ * DshTextGeneration — commit/PR/branch/title generation through the
++ * DeepSeek Harness headless CLI (`dsh --profile headless "<prompt>"`).
++ *
++ * Each operation is a one-shot subprocess run: the prompt asks for a JSON
++ * object, the final assistant text is parsed with `extractJsonObject` +
++ * `JSON.parse`, and the sanitizers shape the result. Attachments are not
++ * supported by the headless CLI and are ignored.
++ *
++ * @module textGeneration/DshTextGeneration
++ */
++
++import { TextGenerationError, type ChatAttachment, type DshSettings } from "@t3tools/contracts";
++import { extractJsonObject } from "@t3tools/shared/schemaJson";
++import { sanitizeBranchFragment, sanitizeFeatureBranchName } from "@t3tools/shared/git";
++import * as Effect from "effect/Effect";
++import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
++
++import { collectStreamAsString } from "../provider/providerSnapshot.ts";
++import {
++  buildBranchNamePrompt,
++  buildCommitMessagePrompt,
++  buildPrContentPrompt,
++  buildThreadTitlePrompt,
++} from "./TextGenerationPrompts.ts";
++import * as TextGeneration from "./TextGeneration.ts";
++import {
++  sanitizeCommitSubject,
++  sanitizePrTitle,
++  sanitizeThreadTitle,
++} from "./TextGenerationUtils.ts";
++
++interface RunHeadlessInput {
++  readonly operation: TextGeneration.TextGenerationOp;
++  readonly cwd: string;
++  readonly prompt: string;
++}
++
++/** Read a string field from the parsed object, empty on absence. */
++function fieldOf(object: Record<string, unknown>, key: string): string {
++  const value = object[key];
++  return typeof value === "string" ? value : "";
++}
++
++/**
++ * Build the one-shot text generation service. The spawner is captured here so
++ * the returned service methods carry no Effect requirements.
++ */
++export const makeDshTextGeneration = Effect.fn("makeDshTextGeneration")(function* (
++  settings: DshSettings,
++) {
++  const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
++
++  /** Run one headless task and return its final assistant text. */
++  const runHeadless = (input: RunHeadlessInput) =>
++    Effect.gen(function* () {
++      const child = yield* spawner.spawn(
++        ChildProcess.make(settings.cliPath, ["--profile", "headless", input.prompt], {
++          cwd: input.cwd,
++          extendEnv: true,
++        }),
++      );
++      const [stdout, stderr, code] = yield* Effect.all(
++        [collectStreamAsString(child.stdout), collectStreamAsString(child.stderr), child.exitCode],
++        { concurrency: "unbounded" },
++      );
++      if (Number(code) !== 0) {
++        return yield* new TextGenerationError({
++          operation: input.operation,
++          detail: stderr.trim().length > 0 ? stderr.trim() : `dsh exited with code ${code}.`,
++        });
++      }
++      return stdout.trim();
++    }).pipe(
++      Effect.scoped,
++      Effect.mapError(
++        (cause) =>
++          new TextGenerationError({
++            operation: input.operation,
++            detail: `Failed to run dsh headless for ${input.operation}.`,
++            cause,
++          }),
++      ),
++    );
++
++  /** Run one headless task and parse its JSON object output. */
++  const runHeadlessJson = (input: RunHeadlessInput) =>
++    runHeadless(input).pipe(
++      Effect.flatMap((text) =>
++        Effect.try({
++          try: () => JSON.parse(extractJsonObject(text)) as Record<string, unknown>,
++          catch: (cause) =>
++            new TextGenerationError({
++              operation: input.operation,
++              detail: "DeepSeek Harness returned invalid structured output.",
++              cause,
++            }),
++        }),
++      ),
++    );
++
++  const generateCommitMessage: TextGeneration.TextGeneration["Service"]["generateCommitMessage"] = (
++    input,
++  ) =>
++    Effect.gen(function* () {
++      const { prompt } = buildCommitMessagePrompt({
++        branch: input.branch,
++        stagedSummary: input.stagedSummary,
++        stagedPatch: input.stagedPatch,
++        includeBranch: input.includeBranch === true,
++        policy: input.policy,
++      });
++      const generated = yield* runHeadlessJson({
++        operation: "generateCommitMessage",
++        cwd: input.cwd,
++        prompt,
++      });
++      const subject = fieldOf(generated, "subject");
++      const body = fieldOf(generated, "body");
++      const branch = fieldOf(generated, "branch");
++      return {
++        subject: sanitizeCommitSubject(subject),
++        body: body.trim(),
++        ...(branch.length > 0 ? { branch: sanitizeFeatureBranchName(branch) } : {}),
++      };
++    });
++
++  const generatePrContent: TextGeneration.TextGeneration["Service"]["generatePrContent"] = (
++    input,
++  ) =>
++    Effect.gen(function* () {
++      const { prompt } = buildPrContentPrompt({
++        baseBranch: input.baseBranch,
++        headBranch: input.headBranch,
++        commitSummary: input.commitSummary,
++        diffSummary: input.diffSummary,
++        diffPatch: input.diffPatch,
++        policy: input.policy,
++        changeRequestTemplate: input.changeRequestTemplate,
++      });
++      const generated = yield* runHeadlessJson({
++        operation: "generatePrContent",
++        cwd: input.cwd,
++        prompt,
++      });
++      return {
++        title: sanitizePrTitle(fieldOf(generated, "title")),
++        body: fieldOf(generated, "body").trim(),
++      };
++    });
++
++  const generateBranchName: TextGeneration.TextGeneration["Service"]["generateBranchName"] = (
++    input,
++  ) =>
++    Effect.gen(function* () {
++      const { prompt } = buildBranchNamePrompt({
++        message: input.message,
++        attachments: input.attachments ?? ([] as ReadonlyArray<ChatAttachment>),
++      });
++      const generated = yield* runHeadlessJson({
++        operation: "generateBranchName",
++        cwd: input.cwd,
++        prompt,
++      });
++      return {
++        branch: sanitizeBranchFragment(fieldOf(generated, "branch")),
++      };
++    });
++
++  const generateThreadTitle: TextGeneration.TextGeneration["Service"]["generateThreadTitle"] = (
++    input,
++  ) =>
++    Effect.gen(function* () {
++      const { prompt } = buildThreadTitlePrompt({
++        message: input.message,
++        previousTitle: input.previousTitle,
++        attachments: input.attachments ?? ([] as ReadonlyArray<ChatAttachment>),
++      });
++      const generated = yield* runHeadlessJson({
++        operation: "generateThreadTitle",
++        cwd: input.cwd,
++        prompt,
++      });
++      return {
++        title: sanitizeThreadTitle(fieldOf(generated, "title")),
++      };
++    });
++
++  return {
++    generateCommitMessage,
++    generatePrContent,
++    generateBranchName,
++    generateThreadTitle,
++  } satisfies TextGeneration.TextGeneration["Service"];
++});
+diff --git a/apps/server/src/textGeneration/TextGeneration.ts b/apps/server/src/textGeneration/TextGeneration.ts
+index 66b7ccd46..b6a4763bd 100644
+--- a/apps/server/src/textGeneration/TextGeneration.ts
++++ b/apps/server/src/textGeneration/TextGeneration.ts
+@@ -8,7 +8,13 @@ import * as ProviderInstanceRegistry from "../provider/Services/ProviderInstance
+ import type { ProviderInstance } from "../provider/ProviderDriver.ts";
+ import type { TextGenerationPolicy } from "./TextGenerationPolicy.ts";
+ 
+-export type TextGenerationProvider = "codex" | "claudeAgent" | "cursor" | "grok" | "opencode";
++export type TextGenerationProvider =
++  | "codex"
++  | "claudeAgent"
++  | "cursor"
++  | "grok"
++  | "opencode"
++  | "dsh";
+ 
+ export interface CommitMessageGenerationInput {
+   cwd: string;
+@@ -119,7 +125,7 @@ export class TextGeneration extends Context.Service<
+ /** @deprecated Use `TextGeneration["Service"]`. */
+ export type TextGenerationShape = TextGeneration["Service"];
+ 
+-type TextGenerationOp =
++export type TextGenerationOp =
+   | "generateCommitMessage"
+   | "generatePrContent"
+   | "generateBranchName"
+diff --git a/apps/web/src/components/Icons.tsx b/apps/web/src/components/Icons.tsx
+index 8ea38c519..404782bcb 100644
+--- a/apps/web/src/components/Icons.tsx
++++ b/apps/web/src/components/Icons.tsx
+@@ -647,6 +647,12 @@ export const AntigravityIcon: Icon = (props) => (
+   </svg>
+ );
+ 
++export const DshIcon: Icon = ({ className, ...props }) => (
++  <svg {...props} role="img" viewBox="0 0 24 24" className={cn("fill-[#4D6BFE]", className)}>
++    <path d="M23.748 4.651c-.254-.124-.364.113-.512.233-.051.04-.094.09-.137.137-.372.397-.806.657-1.373.626-.829-.046-1.537.214-2.163.848-.133-.782-.575-1.248-1.247-1.548-.352-.155-.708-.311-.955-.65-.172-.24-.219-.509-.305-.774-.055-.16-.11-.323-.293-.35-.2-.031-.278.136-.356.276-.313.572-.434 1.202-.422 1.84.027 1.436.633 2.58 1.838 3.393.137.094.172.187.129.323-.082.28-.18.553-.266.833-.055.179-.137.218-.328.14a5.5 5.5 0 0 1-1.737-1.179c-.857-.828-1.631-1.743-2.597-2.46a12 12 0 0 0-.689-.47c-.985-.957.13-1.743.387-1.836.27-.098.094-.433-.778-.428-.872.003-1.67.295-2.687.685a3 3 0 0 1-.465.136 9.6 9.6 0 0 0-2.883-.101c-1.885.21-3.39 1.1-4.497 2.622C.082 8.776-.231 10.854.152 13.02c.403 2.284 1.568 4.175 3.36 5.653 1.857 1.533 3.997 2.284 6.438 2.14 1.482-.085 3.132-.284 4.994-1.86.47.234.962.328 1.78.398.629.058 1.235-.031 1.705-.129.735-.155.684-.836.418-.961-2.155-1.004-1.682-.595-2.112-.926 1.095-1.295 2.768-3.598 3.284-6.733.05-.346.115-.834.108-1.114-.004-.171.035-.238.23-.257a4.2 4.2 0 0 0 1.545-.475c1.397-.763 1.96-2.016 2.093-3.517.02-.23-.004-.467-.247-.588M11.58 18.168c-2.088-1.642-3.101-2.183-3.52-2.16-.39.024-.32.472-.234.763.09.288.207.487.371.74.114.167.192.416-.113.603-.673.416-1.842-.14-1.897-.168-1.361-.801-2.5-1.86-3.301-3.306-.775-1.393-1.225-2.888-1.299-4.482-.02-.385.094-.522.477-.592a4.7 4.7 0 0 1 1.53-.038c2.131.311 3.946 1.264 5.467 2.774.868.86 1.525 1.887 2.202 2.89.72 1.066 1.494 2.082 2.48 2.915.348.291.626.513.892.677-.802.09-2.14.109-3.055-.615zm1.001-6.44a.306.306 0 0 1 .415-.287.3.3 0 0 1 .113.074.3.3 0 0 1 .086.214c0 .17-.136.307-.308.307a.303.303 0 0 1-.306-.307m3.11 1.596c-.2.081-.4.151-.591.16a1.25 1.25 0 0 1-.798-.254c-.274-.23-.47-.358-.551-.758a1.7 1.7 0 0 1 .015-.588c.07-.327-.007-.537-.238-.727-.188-.156-.426-.199-.689-.199a.6.6 0 0 1-.254-.078.253.253 0 0 1-.114-.358a1 1 0 0 1 .192-.21c.356-.202.767-.136 1.146.016.352.144.618.408 1.001.782.392.451.462.576.685.915.176.264.336.536.446.848.066.194-.02.353-.25.45" />
++  </svg>
++);
++
+ export const OpenCodeIcon: Icon = (props) => (
+   <svg {...props} viewBox="0 0 32 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+     <g clipPath="url(#opencode__clip0_1311_94969)">
+diff --git a/apps/web/src/components/chat/providerIconUtils.ts b/apps/web/src/components/chat/providerIconUtils.ts
+index 842c616fe..805863fa4 100644
+--- a/apps/web/src/components/chat/providerIconUtils.ts
++++ b/apps/web/src/components/chat/providerIconUtils.ts
+@@ -1,5 +1,5 @@
+ import { ProviderDriverKind } from "@t3tools/contracts";
+-import { ClaudeAI, CursorIcon, GrokIcon, Icon, OpenAI, OpenCodeIcon } from "../Icons";
++import { ClaudeAI, CursorIcon, DshIcon, GrokIcon, Icon, OpenAI, OpenCodeIcon } from "../Icons";
+ import { PROVIDER_OPTIONS } from "../../session-logic";
+ 
+ export const PROVIDER_ICON_BY_PROVIDER: Partial<Record<ProviderDriverKind, Icon>> = {
+@@ -8,6 +8,7 @@ export const PROVIDER_ICON_BY_PROVIDER: Partial<Record<ProviderDriverKind, Icon>
+   [ProviderDriverKind.make("opencode")]: OpenCodeIcon,
+   [ProviderDriverKind.make("cursor")]: CursorIcon,
+   [ProviderDriverKind.make("grok")]: GrokIcon,
++  [ProviderDriverKind.make("dsh")]: DshIcon,
+ };
+ 
+ function isAvailableProviderOption(option: (typeof PROVIDER_OPTIONS)[number]): option is {
+diff --git a/apps/web/src/components/settings/DiagnosticsSettings.tsx b/apps/web/src/components/settings/DiagnosticsSettings.tsx
+index a472c6a8d..e289aaa33 100644
+--- a/apps/web/src/components/settings/DiagnosticsSettings.tsx
++++ b/apps/web/src/components/settings/DiagnosticsSettings.tsx
+@@ -299,7 +299,7 @@ function formatProcessName(command: string): string {
+ 
+ function formatProcessType(process: ServerProcessDiagnosticsEntry): string {
+   if (process.depth > 0) return "Subprocess";
+-  if (/\b(codex|claude|opencode|cursor)\b/i.test(process.command)) return "Agent";
++  if (/\b(codex|claude|opencode|cursor|dsh)\b/i.test(process.command)) return "Agent";
+   return "Process";
+ }
+ 
+diff --git a/apps/web/src/components/settings/ProviderModelsSection.tsx b/apps/web/src/components/settings/ProviderModelsSection.tsx
+index 9a42961d1..7adf450f1 100644
+--- a/apps/web/src/components/settings/ProviderModelsSection.tsx
++++ b/apps/web/src/components/settings/ProviderModelsSection.tsx
+@@ -35,6 +35,7 @@ const CUSTOM_MODEL_PLACEHOLDER_BY_KIND: Partial<Record<ProviderDriverKind, strin
+   [ProviderDriverKind.make("claudeAgent")]: "claude-sonnet-5",
+   [ProviderDriverKind.make("cursor")]: "claude-sonnet-4-6",
+   [ProviderDriverKind.make("opencode")]: "openai/gpt-5",
++  [ProviderDriverKind.make("dsh")]: "deepseek-v4-flash",
+ };
+ 
+ interface ProviderModelsSectionProps {
+diff --git a/apps/web/src/components/settings/providerDriverMeta.ts b/apps/web/src/components/settings/providerDriverMeta.ts
+index bfee6a8d6..2a225e8a6 100644
+--- a/apps/web/src/components/settings/providerDriverMeta.ts
++++ b/apps/web/src/components/settings/providerDriverMeta.ts
+@@ -2,12 +2,13 @@ import {
+   ClaudeSettings,
+   CodexSettings,
+   CursorSettings,
++  DshSettings,
+   GrokSettings,
+   OpenCodeSettings,
+   ProviderDriverKind,
+ } from "@t3tools/contracts";
+ import type * as Schema from "effect/Schema";
+-import { ClaudeAI, CursorIcon, GrokIcon, type Icon, OpenAI, OpenCodeIcon } from "../Icons";
++import { ClaudeAI, CursorIcon, DshIcon, GrokIcon, type Icon, OpenAI, OpenCodeIcon } from "../Icons";
+ 
+ type ProviderSettingsSchema = {
+   readonly fields: Readonly<Record<string, Schema.Top>>;
+@@ -67,6 +68,13 @@ export const PROVIDER_CLIENT_DEFINITIONS: readonly ProviderClientDefinition[] =
+     icon: OpenCodeIcon,
+     settingsSchema: OpenCodeSettings,
+   },
++  {
++    value: ProviderDriverKind.make("dsh"),
++    label: "DeepSeek Harness",
++    icon: DshIcon,
++    badgeLabel: "Early Access",
++    settingsSchema: DshSettings,
++  },
+ ];
+ 
+ export const PROVIDER_CLIENT_DEFINITION_BY_VALUE: Partial<
+diff --git a/apps/web/src/lib/contextWindow.ts b/apps/web/src/lib/contextWindow.ts
+index 80f7d31cf..5caf47cb9 100644
+--- a/apps/web/src/lib/contextWindow.ts
++++ b/apps/web/src/lib/contextWindow.ts
+@@ -38,6 +38,8 @@ export function formatProviderDisplayName(provider: string | null | undefined):
+       return "Cursor";
+     case "opencode":
+       return "OpenCode";
++    case "dsh":
++      return "DeepSeek Harness";
+     default: {
+       // Title-case unknown driver kinds so they read reasonably.
+       const trimmed = provider.replace(/Agent$/i, "").trim();
+diff --git a/apps/web/src/session-logic.ts b/apps/web/src/session-logic.ts
+index cd5e2aa11..1fa2ef1d5 100644
+--- a/apps/web/src/session-logic.ts
++++ b/apps/web/src/session-logic.ts
+@@ -52,6 +52,12 @@ export const PROVIDER_OPTIONS: Array<{
+     available: true,
+     pickerSidebarBadge: "new",
+   },
++  {
++    value: ProviderDriverKind.make("dsh"),
++    label: "DeepSeek Harness",
++    available: true,
++    pickerSidebarBadge: "new",
++  },
+ ];
+ 
+ export type WorkLogToolLifecycleStatus =
+diff --git a/packages/contracts/src/model.ts b/packages/contracts/src/model.ts
+index 9fcd0d266..f7277df1b 100644
+--- a/packages/contracts/src/model.ts
++++ b/packages/contracts/src/model.ts
+@@ -132,6 +132,7 @@ const CLAUDE_DRIVER_KIND = ProviderDriverKind.make("claudeAgent");
+ const CURSOR_DRIVER_KIND = ProviderDriverKind.make("cursor");
+ const GROK_DRIVER_KIND = ProviderDriverKind.make("grok");
+ const OPENCODE_DRIVER_KIND = ProviderDriverKind.make("opencode");
++const DSH_DRIVER_KIND = ProviderDriverKind.make("dsh");
+ 
+ export const DEFAULT_MODEL = "gpt-5.6-sol";
+ 
+@@ -153,6 +154,7 @@ export const DEFAULT_MODEL_BY_PROVIDER: Partial<Record<ProviderDriverKind, strin
+   [CURSOR_DRIVER_KIND]: "auto",
+   [GROK_DRIVER_KIND]: "grok-build",
+   [OPENCODE_DRIVER_KIND]: "openai/gpt-5",
++  [DSH_DRIVER_KIND]: "deepseek-v4-flash",
+ };
+ 
+ /** Per-provider text generation model defaults. */
+@@ -163,6 +165,7 @@ export const DEFAULT_TEXT_GENERATION_MODEL_BY_PROVIDER: Partial<
+   [CLAUDE_DRIVER_KIND]: "claude-haiku-4-5",
+   [CURSOR_DRIVER_KIND]: "composer-2",
+   [OPENCODE_DRIVER_KIND]: "openai/gpt-5",
++  [DSH_DRIVER_KIND]: "deepseek-v4-flash",
+ };
+ 
+ export const MODEL_SLUG_ALIASES_BY_PROVIDER: Partial<
+@@ -212,6 +215,7 @@ export const MODEL_SLUG_ALIASES_BY_PROVIDER: Partial<
+     "opus-4.5": "claude-opus-4-5",
+   },
+   [OPENCODE_DRIVER_KIND]: {},
++  [DSH_DRIVER_KIND]: {},
+ };
+ 
+ // ── Provider display names ────────────────────────────────────────────
+@@ -222,4 +226,5 @@ export const PROVIDER_DISPLAY_NAMES: Partial<Record<ProviderDriverKind, string>>
+   [CURSOR_DRIVER_KIND]: "Cursor",
+   [GROK_DRIVER_KIND]: "Grok",
+   [OPENCODE_DRIVER_KIND]: "OpenCode",
++  [DSH_DRIVER_KIND]: "DeepSeek Harness",
+ };
+diff --git a/packages/contracts/src/settings.ts b/packages/contracts/src/settings.ts
+index 143087b35..6cfaa41bb 100644
+--- a/packages/contracts/src/settings.ts
++++ b/packages/contracts/src/settings.ts
+@@ -510,6 +510,70 @@ export const OpenCodeSettings = makeProviderSettingsSchema(
+ );
+ export type OpenCodeSettings = typeof OpenCodeSettings.Type;
+ 
++export const DshSettings = makeProviderSettingsSchema(
++  {
++    enabled: Schema.Boolean.pipe(
++      Schema.withDecodingDefault(Effect.succeed(true)),
++      Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
++    ),
++    binaryPath: makeBinaryPathSetting("dsh-jsonrpc-agent").pipe(
++      Schema.annotateKey({
++        title: "Runtime binary path",
++        description:
++          "Path to the DeepSeek Harness SDK runtime executable that serves the JSON-RPC protocol.",
++        providerSettingsForm: {
++          placeholder: "dsh-jsonrpc-agent",
++          clearWhenEmpty: "omit",
++        },
++      }),
++    ),
++    cliPath: makeBinaryPathSetting("dsh").pipe(
++      Schema.annotateKey({
++        title: "CLI binary path",
++        description: "Path to the dsh CLI, used for one-shot text generation and version probes.",
++        providerSettingsForm: { placeholder: "dsh", clearWhenEmpty: "omit" },
++      }),
++    ),
++    cordisConfigPath: TrimmedString.pipe(
++      Schema.withDecodingDefault(Effect.succeed("")),
++      Schema.annotateKey({
++        title: "Cordis config path",
++        description:
++          "Path to the cordis.yml composition the runtime boots. Required — the runtime has no built-in fallback.",
++        providerSettingsForm: {
++          placeholder: "~/.dsh/profiles/agent/cordis.yml",
++          clearWhenEmpty: "omit",
++        },
++      }),
++    ),
++    provider: TrimmedString.pipe(
++      Schema.withDecodingDefault(Effect.succeed("deepseek-official")),
++      Schema.annotateKey({
++        title: "Provider route",
++        description: "Provider route every SDK-created agent runs on.",
++        providerSettingsForm: { clearWhenEmpty: "omit" },
++      }),
++    ),
++    model: TrimmedString.pipe(
++      Schema.withDecodingDefault(Effect.succeed("")),
++      Schema.annotateKey({
++        title: "Model",
++        description:
++          "Model name for SDK-created agents; empty lets the runtime composition decide.",
++        providerSettingsForm: { clearWhenEmpty: "omit" },
++      }),
++    ),
++    customModels: Schema.Array(Schema.String).pipe(
++      Schema.withDecodingDefault(Effect.succeed([])),
++      Schema.annotateKey({ providerSettingsForm: { hidden: true } }),
++    ),
++  },
++  {
++    order: ["binaryPath", "cliPath", "cordisConfigPath", "provider", "model"],
++  },
++);
++export type DshSettings = typeof DshSettings.Type;
++
+ export const ObservabilitySettings = Schema.Struct({
+   otlpTracesUrl: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+   otlpMetricsUrl: TrimmedString.pipe(Schema.withDecodingDefault(Effect.succeed(""))),
+@@ -652,6 +716,7 @@ export const ServerSettings = Schema.Struct({
+     cursor: CursorSettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+     grok: GrokSettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+     opencode: OpenCodeSettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
++    dsh: DshSettings.pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+   }).pipe(Schema.withDecodingDefault(Effect.succeed({}))),
+   // New driver-agnostic instance map. Keyed by `ProviderInstanceId`; values
+   // are `ProviderInstanceConfig` envelopes. The driver-specific config blob
+@@ -755,6 +820,16 @@ const OpenCodeSettingsPatch = Schema.Struct({
+   customModels: Schema.optionalKey(Schema.Array(Schema.String)),
+ });
+ 
++const DshSettingsPatch = Schema.Struct({
++  enabled: Schema.optionalKey(Schema.Boolean),
++  binaryPath: Schema.optionalKey(TrimmedString),
++  cliPath: Schema.optionalKey(TrimmedString),
++  cordisConfigPath: Schema.optionalKey(TrimmedString),
++  provider: Schema.optionalKey(TrimmedString),
++  model: Schema.optionalKey(TrimmedString),
++  customModels: Schema.optionalKey(Schema.Array(Schema.String)),
++});
++
+ export const ServerSettingsPatch = Schema.Struct({
+   // Server settings
+   enableLegacyTokenStreaming: Schema.optionalKey(Schema.Boolean),
+@@ -796,6 +871,7 @@ export const ServerSettingsPatch = Schema.Struct({
+       cursor: Schema.optionalKey(CursorSettingsPatch),
+       grok: Schema.optionalKey(GrokSettingsPatch),
+       opencode: Schema.optionalKey(OpenCodeSettingsPatch),
++      dsh: Schema.optionalKey(DshSettingsPatch),
+     }),
+   ),
+   // Whole-map replacement for the new instance config. Patching individual
+-- 
+2.39.5 (Apple Git-154)
+

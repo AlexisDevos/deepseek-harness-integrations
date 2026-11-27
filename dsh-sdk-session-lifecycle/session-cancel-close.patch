@@ -1,0 +1,624 @@
+From faab4ed8211f132863f17ae369dafd71d4af682b Mon Sep 17 00:00:00 2001
+From: AlexisDevos <87089628+AlexisDevos@users.noreply.github.com>
+Date: Mon, 17 Aug 2026 18:33:36 +0200
+Subject: [PATCH] feat(sdk): add session/cancel and session/close to the wire
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+An external orchestrator driving the SDK runtime over JSON-RPC had no way to
+stop a turn or release one session; closing the whole process was the only
+lever, which takes every sibling session with it. Both README limitation
+lists named this gap.
+
+session/cancel applies agent.cancel({ kind: 'user' }) — the same cancellation
+the ACP bridge uses, so the two front ends behave alike. It assigns no
+prompt-level outcome: the cancelled activity settles through its own
+session.event stream, matching how session/prompt already refuses to
+attribute results. An unknown id is a no-op rather than an error.
+
+session/close awaits an in-flight session creation before closing, so a
+pending creation cannot leak past the close, and drops the record before
+disposing so a concurrent prompt cannot find a closing record. Durable
+session data stays on disk, but a closed id is terminal for the wire:
+reusing it hits the persistence collision, so callers mint a fresh id. That
+residual limitation is documented rather than papered over.
+
+Surfaced as HarnessClient.cancelSession()/closeSession() and the
+session-level HarnessSession.cancel()/close().
+
+Known gap: the README.zh.md twins are not updated, so
+verify-translation-pairing reports the three sdk READMEs out of sync.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ packages/sdk/client/README.md                |   8 +-
+ packages/sdk/client/src/api.ts               |  31 +++++
+ packages/sdk/client/src/client.ts            |  32 +++++
+ packages/sdk/client/tests/fake-runtime.ts    |  27 +++-
+ packages/sdk/client/tests/sdk-client.spec.ts |  43 +++++++
+ packages/sdk/protocol/README.md              |   7 +-
+ packages/sdk/protocol/src/index.ts           |   4 +
+ packages/sdk/protocol/src/types.ts           |  28 ++++-
+ packages/sdk/server/README.md                |   4 +-
+ packages/sdk/server/src/server.ts            |  51 ++++++++
+ packages/sdk/server/tests/server.spec.ts     | 126 +++++++++++++++++++
+ 11 files changed, 353 insertions(+), 8 deletions(-)
+
+diff --git a/packages/sdk/client/README.md b/packages/sdk/client/README.md
+index b33457875f..76e99f1d17 100644
+--- a/packages/sdk/client/README.md
++++ b/packages/sdk/client/README.md
+@@ -25,9 +25,11 @@ The subprocess starts lazily on first use and stays owned by the instance across
+ 
+ `run(input, { sessionId?, onNotification? })` owns one activity interval: it queues the prompt, waits until its `MessageId` appears in a durable `agent/inbox/spliced` receipt, then collects through the next whole-agent `idle`. It returns `RunResult { sessionId, finalResponse, events, notifications }`. `finalResponse` is the last committed root-session assistant text in that interval, not a response causally assigned to the prompt; steering, injected context, and other queued work may contribute before idle. `events` contains root-session events, while `notifications` also contains descendants discovered from `subagent.started`, all in wire order. The result carries no prompt-level status or turn reason. Transport loss, timeout, and protocol violations reject; model outcomes remain observable in the event stream without being attributed to one input.
+ 
++`session.cancel()` asks the runtime to cancel the session's active work (idempotent — an unknown id answers `cancelled: false`, a no-op) and `session.close()` disposes its live agent; a closed handle refuses further runs on the id, which stays terminal for the wire, so continue on a fresh `session()` instead.
++
+ ## HarnessClient
+ 
+-The protocol client under the owned-run API: explicit `start()`/`initialize()`/`prompt()`/`request()`/`close()`, plus notification subscriptions. `prompt()` returns the queued message id as soon as the runtime accepts it; it never waits for agent activity. `subscribe(filter?)` returns a `NotificationSubscription` (awaitable `next()`, non-blocking `tryNext()`, async iteration); `subscribeSessionTree(id)` scopes to one session and the descendants discovered from `subagent.started` lineage edges — the runtime notifies for every session in its context, and scoping is client-side, exactly like the Python SDK. Error surfaces are typed and exported from this package: `JsonRpcResponseError` (wire error response, code/data preserved), `RequestTimeoutError` (a configured bound elapsed), `SdkProtocolError` (a response outside the documented protocol), `TransportClosedError` (the runtime is gone — message carries the exit code and a bounded stderr tail).
++The protocol client under the owned-run API: explicit `start()`/`initialize()`/`prompt()`/`cancelSession()`/`closeSession()`/`request()`/`close()`, plus notification subscriptions. `prompt()` returns the queued message id as soon as the runtime accepts it; it never waits for agent activity. `cancelSession(id)` and `closeSession(id)` are the typed wire methods under the session-level `cancel()`/`close()`. `subscribe(filter?)` returns a `NotificationSubscription` (awaitable `next()`, non-blocking `tryNext()`, async iteration); `subscribeSessionTree(id)` scopes to one session and the descendants discovered from `subagent.started` lineage edges — the runtime notifies for every session in its context, and scoping is client-side, exactly like the Python SDK. Error surfaces are typed and exported from this package: `JsonRpcResponseError` (wire error response, code/data preserved), `RequestTimeoutError` (a configured bound elapsed), `SdkProtocolError` (a response outside the documented protocol), `TransportClosedError` (the runtime is gone — message carries the exit code and a bounded stderr tail).
+ 
+ `close()` requests protocol `shutdown` (bounded by `shutdownTimeoutMs`, default 1000 ms), then walks a stdin-EOF → SIGTERM → SIGKILL ladder (`disposeEofGraceMs` default 6000, `disposeGraceMs` default 3000) until the process has actually exited. The ladder is private to this client: it runs outside any harness context, so it cannot ride the [`dsh-subprocess`](../../subprocess/README.md) service — the seam's documented exception for SDK-managed transports. It is idempotent, and a closed client refuses reuse.
+ 
+@@ -44,6 +46,6 @@ None; this package neither assembles nor sends a provider request.
+ ## Known Limitations and Deferred Work
+ 
+ - **No bundled-runtime resolution** — callers name the runtime executable explicitly; packaged-executable discovery stays Python-side until a TypeScript distribution consumer exists.
+-- **No mid-turn cancel** — the wire has no prompt-cancel method; abandoning a turn means closing the runtime (see the protocol's [Known Limitations](../protocol/README.md)).
+-- **No per-prompt result or cancel** — low-level `prompt()` returns only an enqueue receipt; high-level `run()` owns receipt-to-idle collection, and abandoning it means closing the runtime.
++- **No per-prompt result attribution** — low-level `prompt()` returns only an enqueue receipt; high-level `run()` owns receipt-to-idle collection, and the wire assigns no prompt-level status or turn reason to any input.
++- **No session reopen** — `session.close()` is terminal for the wire; continue on a fresh `session()` instead of reusing the closed id.
+ - **Client→server notifications and server→client requests are unimplemented** on both wire ends; the transport carries them for future approval flows.
+diff --git a/packages/sdk/client/src/api.ts b/packages/sdk/client/src/api.ts
+index d615caece5..23f16e6752 100644
+--- a/packages/sdk/client/src/api.ts
++++ b/packages/sdk/client/src/api.ts
+@@ -10,6 +10,7 @@
+ import { randomUUID } from 'node:crypto'
+ import { resolve } from 'node:path'
+ import type { SessionEvent } from '@deepseek-ai/dsh-session'
++import type { SessionCancelResult, SessionCloseResult } from '@deepseek-ai/dsh-sdk-protocol'
+ import { HarnessClient, isRecord, SdkProtocolError } from './client.ts'
+ import type { ContentBlock, DeepSeekHarnessOptions, HarnessClientOptions, HarnessNotification, RunResult } from './types.ts'
+ 
+@@ -130,6 +131,9 @@ export interface RunOptions {
+  * One SDK session: a stable id plus owned activity intervals.
+  */
+ export class HarnessSession {
++  /** Whether this handle closed its session; a closed id must not be reused. */
++  private closed = false
++
+   /**
+    * @param harness - the owning harness (supplies the client and handshake).
+    * @param id - the wire session id this handle runs on.
+@@ -144,6 +148,9 @@ export class HarnessSession {
+    * or a protocol error.
+    */
+   async run(input: string | ContentBlock[], options?: Pick<RunOptions, 'onNotification'>): Promise<RunResult> {
++    if (this.closed) {
++      throw new Error(`session ${this.id} is closed; create a new session instead of reusing a closed id`)
++    }
+     await this.harness.start()
+     const client = this.harness.client
+     const contentBlocks = normalizeInput(input)
+@@ -192,6 +199,30 @@ export class HarnessSession {
+       notifications,
+     }
+   }
++
++  /**
++   * Cancel the active work on this session. Idempotent: an unknown id (no
++   * prior prompt reached the server) answers `cancelled: false`, a no-op.
++   * @returns whether a live session received the cancellation.
++   */
++  async cancel(): Promise<SessionCancelResult> {
++    await this.harness.start()
++    return this.harness.client.cancelSession(this.id)
++  }
++
++  /**
++   * Close this session and dispose its live agent. Durable session data stays
++   * on disk; this handle refuses further runs on the closed id.
++   * @returns whether a live session was disposed. A repeat call, or a session
++   * the runtime never created, reports `closed: false`.
++   */
++  async close(): Promise<SessionCloseResult> {
++    if (this.closed) return { closed: false }
++    await this.harness.start()
++    const result = await this.harness.client.closeSession(this.id)
++    if (result.closed) this.closed = true
++    return result
++  }
+ }
+ 
+ /**
+diff --git a/packages/sdk/client/src/client.ts b/packages/sdk/client/src/client.ts
+index 1937f4a1dc..d8bef6fdea 100644
+--- a/packages/sdk/client/src/client.ts
++++ b/packages/sdk/client/src/client.ts
+@@ -18,6 +18,10 @@ import {
+   JsonRpcResponseError,
+   type InitializeParams,
+   type InitializeResult,
++  type SessionCancelParams,
++  type SessionCancelResult,
++  type SessionCloseParams,
++  type SessionCloseResult,
+   type SessionPromptParams,
+ } from '@deepseek-ai/dsh-sdk-protocol'
+ import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+@@ -289,6 +293,34 @@ export class HarnessClient {
+     return result.messageId
+   }
+ 
++  /**
++   * Cancel the active work on one SDK session.
++   * @param sessionId - target session; an unknown id cancels nothing.
++   * @returns whether a live session received the cancellation.
++   */
++  async cancelSession(sessionId: string): Promise<SessionCancelResult> {
++    const params: SessionCancelParams = { sessionId }
++    const result = await this.request('session/cancel', { ...params })
++    if (!isRecord(result) || typeof result.cancelled !== 'boolean') {
++      throw new SdkProtocolError(`session/cancel returned no settlement: ${JSON.stringify(result)}`)
++    }
++    return { cancelled: result.cancelled }
++  }
++
++  /**
++   * Close one SDK session and dispose its live agent.
++   * @param sessionId - target session; an unknown id closes nothing.
++   * @returns whether a live session was disposed.
++   */
++  async closeSession(sessionId: string): Promise<SessionCloseResult> {
++    const params: SessionCloseParams = { sessionId }
++    const result = await this.request('session/close', { ...params })
++    if (!isRecord(result) || typeof result.closed !== 'boolean') {
++      throw new SdkProtocolError(`session/close returned no settlement: ${JSON.stringify(result)}`)
++    }
++    return { closed: result.closed }
++  }
++
+   /**
+    * Send one JSON-RPC request and await its result.
+    * @param method - the wire method name.
+diff --git a/packages/sdk/client/tests/fake-runtime.ts b/packages/sdk/client/tests/fake-runtime.ts
+index 4fb2b6017a..169860eba4 100644
+--- a/packages/sdk/client/tests/fake-runtime.ts
++++ b/packages/sdk/client/tests/fake-runtime.ts
+@@ -4,7 +4,8 @@
+  * env vars — no model, no network, no harness imports. Speaks the runtime's
+  * newline-delimited JSON-RPC protocol on stdio: answers `initialize`,
+  * `session/prompt` (streaming scripted `session.event` notifications, then
+- * `session.finished`, then the response), and `shutdown`.
++ * `session.finished`, then the response), `session/cancel`, `session/close`,
++ * and `shutdown`.
+  *
+  * Script vocabulary (all optional):
+  * - `FAKE_TEXT`: assistant text for each turn (default `hello from fake runtime`).
+@@ -42,6 +43,11 @@
+  * - `FAKE_STDERR`: write this line to stderr at boot (diagnostics-tail probe).
+  * - `FAKE_STDERR_NO_NEWLINE`: write this to stderr WITHOUT a newline (buffer-flush probe).
+  * - `FAKE_RECORD_INIT`: append each `initialize` params JSON to this file (handshake probe).
++ * - `FAKE_CANCEL_RESULT`: `session/cancel` answers `{ cancelled: <value> }`
++ *   (default `true`); `FAKE_CANCEL_ECHO`: emit one `session.event` (the cancel
++ *   receipt) before answering; `FAKE_CANCEL_MALFORMED`: answer `{}` instead.
++ * - `FAKE_CLOSE_RESULT`: `session/close` answers `{ closed: <value> }` (default
++ *   `true`); `FAKE_CLOSE_MALFORMED`: answer `{}` (wire-validation probe).
+  */
+ 
+ import { appendFileSync, existsSync, writeFileSync } from 'node:fs'
+@@ -222,6 +228,25 @@ reader.on('line', (line) => {
+       respond({ messageId })
+       return
+     }
++    case 'session/cancel': {
++      const sessionId = sessionIdOf(frame.params)
++      if (env.FAKE_CANCEL_MALFORMED !== undefined) {
++        respond({})
++        return
++      }
++      if (env.FAKE_CANCEL_ECHO !== undefined) {
++        event(sessionId, 'turn/end', { turn: 0, reason: { kind: 'cancelled' } })
++      }
++      respond({ cancelled: env.FAKE_CANCEL_RESULT === undefined ? true : env.FAKE_CANCEL_RESULT === 'true' })
++      return
++    }
++    case 'session/close':
++      if (env.FAKE_CLOSE_MALFORMED !== undefined) {
++        respond({})
++        return
++      }
++      respond({ closed: env.FAKE_CLOSE_RESULT === undefined ? true : env.FAKE_CLOSE_RESULT === 'true' })
++      return
+     case 'shutdown':
+       respond({})
+       // An EOF-ignoring fake also refuses the protocol exit, so the client's
+diff --git a/packages/sdk/client/tests/sdk-client.spec.ts b/packages/sdk/client/tests/sdk-client.spec.ts
+index a710a44c1d..837aedcdab 100644
+--- a/packages/sdk/client/tests/sdk-client.spec.ts
++++ b/packages/sdk/client/tests/sdk-client.spec.ts
+@@ -242,6 +242,49 @@ describe('DeepSeekHarness', () => {
+   })
+ })
+ 
++describe('session cancellation and close', () => {
++  it('cancels a session through the wire and reports the runtime settlement', async () => {
++    const harness = harnessWith({})
++    const session = harness.session('cancel-me')
++    await expect(session.cancel()).resolves.toEqual({ cancelled: true })
++  })
++
++  it('propagates a scripted no-op cancellation', async () => {
++    const harness = harnessWith({ FAKE_CANCEL_RESULT: 'false' })
++    const session = harness.session('cancel-ghost')
++    await expect(session.cancel()).resolves.toEqual({ cancelled: false })
++  })
++
++  it('rejects a malformed cancel settlement as a protocol error', async () => {
++    const harness = harnessWith({ FAKE_CANCEL_MALFORMED: '1' })
++    const session = harness.session('cancel-malformed')
++    await expect(session.cancel()).rejects.toThrow(SdkProtocolError)
++  })
++
++  it('closes a session through the wire and refuses further runs on the closed handle', async () => {
++    const harness = harnessWith({})
++    const session = harness.session('close-me')
++    await expect(session.close()).resolves.toEqual({ closed: true })
++    // Idempotent from the handle: the runtime already dropped the record.
++    await expect(session.close()).resolves.toEqual({ closed: false })
++    await expect(session.run('again')).rejects.toThrow('session close-me is closed; create a new session instead of reusing a closed id')
++  })
++
++  it('keeps the handle open when the runtime reports nothing was closed', async () => {
++    const harness = harnessWith({ FAKE_CLOSE_RESULT: 'false' })
++    const session = harness.session('close-miss')
++    await expect(session.close()).resolves.toEqual({ closed: false })
++    // The handle never entered its closed state, so a run is still admitted.
++    await expect(session.run('still open')).resolves.toMatchObject({ finalResponse: 'hello from fake runtime' })
++  })
++
++  it('rejects a malformed close settlement as a protocol error', async () => {
++    const harness = harnessWith({ FAKE_CLOSE_MALFORMED: '1' })
++    const session = harness.session('close-malformed')
++    await expect(session.close()).rejects.toThrow(SdkProtocolError)
++  })
++})
++
+ describe('HarnessClient', () => {
+   it('times out a hung request at the per-call bound', async () => {
+     const client = new HarnessClient(fakeLaunch({ FAKE_HANG_PROMPT: '1' }))
+diff --git a/packages/sdk/protocol/README.md b/packages/sdk/protocol/README.md
+index 9024f9ca34..6376831ea6 100644
+--- a/packages/sdk/protocol/README.md
++++ b/packages/sdk/protocol/README.md
+@@ -16,13 +16,15 @@ The shared wire protocol for the DeepSeek Harness SDK runtime: one newline-delim
+ |---|---|---|
+ | client→server | `initialize` | `InitializeParams` → `InitializeResult` |
+ | client→server | `session/prompt` | `SessionPromptParams` → `SessionPromptResult` (durable enqueue receipt) |
++| client→server | `session/cancel` | `SessionCancelParams` → `SessionCancelResult` (whether a live session received the cancellation) |
++| client→server | `session/close` | `SessionCloseParams` → `SessionCloseResult` (whether a live session was disposed) |
+ | client→server | `shutdown` | no params → `{}` |
+ | server→client | `session.event` | `SessionEventNotification` (every session in the runtime, unfiltered) |
+ | server→client | `session.status` | `SessionStatusNotification` (whole-agent `running`/`idle` transition) |
+ | server→client | `subagent.started` | `SubagentStartedNotification` |
+ | server→client | `subagent.finished` | `SubagentFinishedNotification` (in-process runs only) |
+ 
+-`HarnessSdkRequestMap` and `HarnessSdkNotificationMap` index these by method name. `SessionPromptResult.messageId` identifies the queued `UserMessage`; it does not identify a later assistant message, turn ending, or prompt result. Clients combine the open-ended `session.event` stream with agent-wide `session.status` according to their own activity ownership. `SubagentFinishedNotification.lastAssistantMessage` contains the child's last non-empty assistant message or, when no such message exists, its accumulated assistant text; the field is absent when the child produced neither. `InitializeParams.maxTokens` is an optional positive safe integer that caps each conversation-model output for SDK-created agents and their in-process descendants; omission allows the selected adapter's exact-model default to apply, or otherwise preserves provider behavior. The notification payload types depend on `SessionEvent` (`dsh-session`), `ContentBlock` (`dsh-llm`), and `SubagentStopReason` (`dsh-subagent`) — the protocol streams full session-log envelopes, so the session vocabulary is part of the wire contract. `serverInfo.name` stays the wire-stable `deepseek-harness-sdk-runtime`.
++`HarnessSdkRequestMap` and `HarnessSdkNotificationMap` index these by method name. `SessionPromptResult.messageId` identifies the queued `UserMessage`; it does not identify a later assistant message, turn ending, or prompt result. Clients combine the open-ended `session.event` stream with agent-wide `session.status` according to their own activity ownership. `session/cancel` asks the runtime to cancel the addressed session's active work and clear its queued work; an unknown id answers `cancelled: false` (a no-op), and the runtime does not assign a prompt-level outcome — clients observe the cancelled activity's own `session.event` settlement. `session/close` disposes the addressed session's live agent; durable session data stays on disk, but a closed id is terminal for the wire — a later `session/prompt` on it fails the persistence collision, so clients mint a fresh id instead of reopening one. `SubagentFinishedNotification.lastAssistantMessage` contains the child's last non-empty assistant message or, when no such message exists, its accumulated assistant text; the field is absent when the child produced neither. `InitializeParams.maxTokens` is an optional positive safe integer that caps each conversation-model output for SDK-created agents and their in-process descendants; omission allows the selected adapter's exact-model default to apply, or otherwise preserves provider behavior. The notification payload types depend on `SessionEvent` (`dsh-session`), `ContentBlock` (`dsh-llm`), and `SubagentStopReason` (`dsh-subagent`) — the protocol streams full session-log envelopes, so the session vocabulary is part of the wire contract. `serverInfo.name` stays the wire-stable `deepseek-harness-sdk-runtime`.
+ 
+ ## Model Experience
+ 
+@@ -35,5 +37,6 @@ None; this package neither assembles nor sends a provider request.
+ ## Known Limitations and Deferred Work
+ 
+ - **No protocol-version negotiation** — the handshake carries only `serverInfo.version` (`0.0.1`, unvalidated by clients); pre-release stance, no compatibility promise.
+-- **No cancel or session-close methods** — a client abandons a turn by closing the runtime process; see the [`dsh-sdk-jsonrpc-server` README](../server/README.md).
++- **No session reopen** — `session/close` is terminal for the wire: the durable data survives on disk, but a closed id must not be reused for a new agent; clients mint a fresh id to continue.
++- **No approval answer** — the wire has no prompt-level permission decision; a deployment answers tool permissions by policy in its `cordis.yml` composition.
+ - **Server→client requests are dead capability** — the transport supports them, but the server never sends one; the Python SDK's responder surface exists for future approval flows.
+diff --git a/packages/sdk/protocol/src/index.ts b/packages/sdk/protocol/src/index.ts
+index 5f0aaca21d..36ba61e33a 100644
+--- a/packages/sdk/protocol/src/index.ts
++++ b/packages/sdk/protocol/src/index.ts
+@@ -16,6 +16,10 @@ export type {
+   InitializeParams,
+   InitializeResult,
+   SdkRunStatus,
++  SessionCancelParams,
++  SessionCancelResult,
++  SessionCloseParams,
++  SessionCloseResult,
+   SessionEventNotification,
+   SessionStatusNotification,
+   SessionPromptParams,
+diff --git a/packages/sdk/protocol/src/types.ts b/packages/sdk/protocol/src/types.ts
+index 533b5f23c5..122cabca05 100644
+--- a/packages/sdk/protocol/src/types.ts
++++ b/packages/sdk/protocol/src/types.ts
+@@ -1,5 +1,5 @@
+ /**
+- * Named wire types for the DeepSeek Harness SDK runtime protocol: the three
++ * Named wire types for the DeepSeek Harness SDK runtime protocol: the five
+  * request/result pairs and the four server-to-client notification payloads
+  * exchanged over the newline-delimited JSON-RPC stdio transport. The server
+  * plugin (`@deepseek-ai/dsh-sdk-jsonrpc-server`) and SDK clients share these shapes;
+@@ -44,6 +44,30 @@ export interface SessionPromptResult {
+   messageId: string
+ }
+ 
++/** Cancel the active work on one SDK session. */
++export interface SessionCancelParams {
++  /** The SDK-side session id; an unknown id cancels nothing. */
++  sessionId: string
++}
++
++/** Settlement of one cancel attempt. */
++export interface SessionCancelResult {
++  /** Whether a live session existed and received the cancellation. */
++  cancelled: boolean
++}
++
++/** Close one SDK session and dispose its live agent. */
++export interface SessionCloseParams {
++  /** The SDK-side session id; an unknown id closes nothing. */
++  sessionId: string
++}
++
++/** Settlement of one close attempt. */
++export interface SessionCloseResult {
++  /** Whether a live session existed and was disposed. */
++  closed: boolean
++}
++
+ /** Deployment-mapped SDK outcome: `ok` for an accepted result, `error` otherwise. */
+ export type SdkRunStatus = 'ok' | 'error'
+ 
+@@ -101,5 +125,7 @@ export interface HarnessSdkNotificationMap {
+ export interface HarnessSdkRequestMap {
+   'initialize': { params: InitializeParams; result: InitializeResult }
+   'session/prompt': { params: SessionPromptParams; result: SessionPromptResult }
++  'session/cancel': { params: SessionCancelParams; result: SessionCancelResult }
++  'session/close': { params: SessionCloseParams; result: SessionCloseResult }
+   'shutdown': { params: undefined; result: Record<string, never> }
+ }
+diff --git a/packages/sdk/server/README.md b/packages/sdk/server/README.md
+index 5377b4fcf4..2641bd6e1d 100644
+--- a/packages/sdk/server/README.md
++++ b/packages/sdk/server/README.md
+@@ -24,6 +24,8 @@ The plugin answers `shutdown`, flushes the response, disposes the root context s
+ 
+ `initialize.serverInfo.name` is the wire-stable `deepseek-harness-sdk-runtime`. An optional positive `initialize.maxTokens` becomes the request output cap of each SDK-created agent and its in-process descendants; invalid values reject initialization, while omission sends no SDK cap and allows the selected adapter or provider route default to apply. `session/prompt` queues one identified user message and immediately returns `{ messageId }`. The server streams every durable fact as `session.event` and every whole-agent lifecycle transition as `session.status`; it does not assign an assistant message or `turn/end` to that prompt. Independent requests may enqueue more work on the same session. Persistence roots and persona come from `cordis.yml`.
+ 
++`session/cancel` cancels the addressed session's active turn and clears its queued work (`agent.cancel({ kind: 'user' })`, the same cancellation the ACP bridge applies); it answers `{ cancelled: false }` for an unknown id, rejects for a record whose agent was disposed outside the server, and assigns no prompt-level outcome — the cancelled activity settles through its own `session.event` stream. `session/close` disposes the addressed session's live agent and drops the server record, answering `{ closed: false }` when no live session exists; a creation still in flight is awaited first so it cannot leak past the close. Durable session data stays on disk, but the id is terminal: a later `session/prompt` on a closed id fails the persistence collision, so clients mint a fresh id to continue.
++
+ ## Model Experience
+ 
+ ### SDK user message
+@@ -42,7 +44,7 @@ Append-only; newly visible content follows the reusable request prefix and does
+ 
+ ## Known Limitations and Deferred Work
+ 
+-- **The wire has no per-session close or prompt-cancel method** — SDK-created agents remain live until process shutdown.
++- **No per-session reopen** — `session/close` disposes the live agent but the closed id must not be reused; a later prompt on it fails the persistence collision.
+ - **There is no per-prompt result** — `MessageId` identifies inbox admission only; clients that own an automation interval must define and observe that interval themselves.
+ - **stdout purity is deployment-enforced** — a surrounding config can still load a stdout logger and corrupt the JSON-RPC channel; this plugin does not inspect or veto sibling loggers.
+ - **Automatic adapter mounting is DeepSeek-specific** — `initialize` can reuse any pre-registered model adapter, but its only fallback mounts `dsh-llm-deepseek`.
+diff --git a/packages/sdk/server/src/server.ts b/packages/sdk/server/src/server.ts
+index 195caa908d..96a1f85f7f 100644
+--- a/packages/sdk/server/src/server.ts
++++ b/packages/sdk/server/src/server.ts
+@@ -18,6 +18,10 @@ import type {
+   InitializeParams,
+   InitializeResult,
+   JsonRpcTransportPeer,
++  SessionCancelParams,
++  SessionCancelResult,
++  SessionCloseParams,
++  SessionCloseResult,
+   SessionEventNotification,
+   SessionPromptParams,
+   SessionPromptResult,
+@@ -142,6 +146,49 @@ export class HarnessSdkJsonRpcServer {
+     return { messageId: message.id }
+   }
+ 
++  /**
++   * Cancel the active work on one SDK session.
++   * @param params - target session.
++   * @returns whether a live session received the cancellation. Unknown ids
++   * are no-ops (`cancelled: false`), mirroring the ACP bridge.
++   */
++  cancelSession(params: SessionCancelParams): SessionCancelResult {
++    if (this.shuttingDown) throw new Error('SDK server is shutting down')
++    const rec = this.sessions.get(params.sessionId)
++    if (rec === undefined) return { cancelled: false }
++    // Same liveness validation as prompt: a record whose agent was disposed
++    // outside the server must not be driven, not even for cancellation.
++    if (this.ctx.agents.get(rec.handle.agent.id) !== rec.handle.agent) {
++      throw new Error(`session agent was disposed outside the server: ${params.sessionId}`)
++    }
++    rec.handle.agent.cancel({ kind: 'user' })
++    return { cancelled: true }
++  }
++
++  /**
++   * Close one SDK session: dispose its live agent and drop the server record.
++   * Durable session data stays on disk; the id must not be reused for a new
++   * agent (a later `session/prompt` on it fails on the persistence collision).
++   * @param params - target session.
++   * @returns whether a live session was disposed. Unknown ids are no-ops
++   * (`closed: false`).
++   */
++  async closeSession(params: SessionCloseParams): Promise<SessionCloseResult> {
++    if (this.shuttingDown) throw new Error('SDK server is shutting down')
++    // A pending creation must land in the map before it can be closed, or the
++    // record would leak past this close and outlive the caller's intent.
++    const pending = this.sessionCreations.get(params.sessionId)
++    if (pending !== undefined) {
++      await pending.then(() => undefined, () => undefined)
++    }
++    const rec = this.sessions.get(params.sessionId)
++    if (rec === undefined) return { closed: false }
++    // Drop before disposal: a concurrent prompt must not find a closing record.
++    this.sessions.delete(params.sessionId)
++    await rec.handle.dispose()
++    return { closed: true }
++  }
++
+   /**
+    * Dispose server-owned agents, adapter, and subscriptions to quiescence.
+    * The surrounding context remains running.
+@@ -193,6 +240,10 @@ export class HarnessSdkJsonRpcServer {
+         return this.initialize(params as unknown as InitializeParams)
+       case 'session/prompt':
+         return this.prompt(params as unknown as SessionPromptParams)
++      case 'session/cancel':
++        return this.cancelSession(params as unknown as SessionCancelParams)
++      case 'session/close':
++        return this.closeSession(params as unknown as SessionCloseParams)
+       case 'shutdown':
+         return this.shutdown()
+       default:
+diff --git a/packages/sdk/server/tests/server.spec.ts b/packages/sdk/server/tests/server.spec.ts
+index 495f1d90f4..14269f5a1c 100644
+--- a/packages/sdk/server/tests/server.spec.ts
++++ b/packages/sdk/server/tests/server.spec.ts
+@@ -868,6 +868,132 @@ describe('HarnessSdkJsonRpcServer', () => {
+     }
+   })
+ 
++  it('cancels the active work of a known session and ignores unknown ids', async () => {
++    const cancel = vi.fn<Agent['cancel']>()
++    const agent = ({
++      id: SessionId('busy'),
++      cancel,
++      followup: vi.fn<Agent['followup']>(),
++    } satisfies Pick<Agent, 'id' | 'cancel' | 'followup'>) as unknown as Agent
++    const handle = { agent, dispose: vi.fn(() => Promise.resolve()) }
++    const liveAgents = new Map<string, Agent>([['busy', agent]])
++    const ctx = {
++      on: vi.fn(() => () => undefined),
++      agents: {
++        create: vi.fn(async () => handle),
++        get: (id: SessionId) => liveAgents.get(String(id)),
++      },
++      get: () => undefined,
++    } as unknown as Context
++    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
++    await server.prompt({ sessionId: 'busy', contentBlocks: [{ type: 'text', text: 'go' }] })
++
++    expect(server.cancelSession({ sessionId: 'busy' })).toEqual({ cancelled: true })
++    expect(cancel).toHaveBeenCalledWith({ kind: 'user' })
++
++    expect(server.cancelSession({ sessionId: 'ghost' })).toEqual({ cancelled: false })
++    expect(cancel).toHaveBeenCalledOnce()
++
++    // A record whose agent was disposed outside the server must not be driven.
++    liveAgents.delete('busy')
++    expect(() => server.cancelSession({ sessionId: 'busy' }))
++      .toThrow('session agent was disposed outside the server: busy')
++
++    await server.shutdown()
++  })
++
++  it('routes session/cancel and session/close through the JSON-RPC dispatcher', async () => {
++    const cancel = vi.fn<Agent['cancel']>()
++    const agent = ({
++      id: SessionId('routed'),
++      cancel,
++      followup: vi.fn<Agent['followup']>(),
++    } satisfies Pick<Agent, 'id' | 'cancel' | 'followup'>) as unknown as Agent
++    const handle = { agent, dispose: vi.fn(() => Promise.resolve()) }
++    const ctx = {
++      on: vi.fn(() => () => undefined),
++      agents: {
++        create: vi.fn(async () => handle),
++        get: (id: SessionId) => (String(id) === 'routed' ? agent : undefined),
++      },
++      get: () => undefined,
++    } as unknown as Context
++    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
++    await server.handleRequest('session/prompt', { sessionId: 'routed', contentBlocks: [{ type: 'text', text: 'go' }] })
++
++    await expect(server.handleRequest('session/cancel', { sessionId: 'routed' }))
++      .resolves.toEqual({ cancelled: true })
++    expect(cancel).toHaveBeenCalledWith({ kind: 'user' })
++
++    await expect(server.handleRequest('session/close', { sessionId: 'routed' }))
++      .resolves.toEqual({ closed: true })
++    expect(handle.dispose).toHaveBeenCalledOnce()
++    await expect(server.handleRequest('session/close', { sessionId: 'routed' }))
++      .resolves.toEqual({ closed: false })
++
++    await server.shutdown()
++    // Shutdown must not double-dispose a record that close already removed.
++    expect(handle.dispose).toHaveBeenCalledOnce()
++    // A shut-down server rejects further session operations.
++    expect(() => server.cancelSession({ sessionId: 'routed' })).toThrow('SDK server is shutting down')
++    await expect(server.closeSession({ sessionId: 'routed' })).rejects.toThrow('SDK server is shutting down')
++  })
++
++  it('closes a session whose creation is still in flight once it lands', async () => {
++    const agent = ({
++      id: SessionId('landing'),
++      followup: vi.fn<Agent['followup']>(),
++    } satisfies Pick<Agent, 'id' | 'followup'>) as unknown as Agent
++    const handle = { agent, dispose: vi.fn(() => Promise.resolve()) }
++    let resolveCreate: ((value: AgentHandle) => void) | undefined
++    const creation = new Promise<AgentHandle>((resolve) => { resolveCreate = resolve })
++    const ctx = {
++      on: vi.fn(() => () => undefined),
++      agents: {
++        create: vi.fn(() => creation),
++        get: (id: SessionId) => (String(id) === 'landing' ? agent : undefined),
++      },
++      get: () => undefined,
++    } as unknown as Context
++    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
++    const promptPromise = server.prompt({ sessionId: 'landing', contentBlocks: [{ type: 'text', text: 'go' }] })
++    // closeSession awaits the pending creation before looking up the record.
++    const closePromise = server.closeSession({ sessionId: 'landing' })
++    resolveCreate?.(handle)
++    await promptPromise
++    await expect(closePromise).resolves.toEqual({ closed: true })
++    expect(handle.dispose).toHaveBeenCalledOnce()
++    await server.shutdown()
++  })
++
++  it('closes a known session by disposing its handle and ignores unknown ids', async () => {
++    const agent = ({
++      id: SessionId('closable'),
++      followup: vi.fn<Agent['followup']>(),
++    } satisfies Pick<Agent, 'id' | 'followup'>) as unknown as Agent
++    const handle = { agent, dispose: vi.fn(() => Promise.resolve()) }
++    const liveAgents = new Map<string, Agent>([['closable', agent]])
++    const ctx = {
++      on: vi.fn(() => () => undefined),
++      agents: {
++        create: vi.fn(async () => handle),
++        get: (id: SessionId) => liveAgents.get(String(id)),
++      },
++      get: () => undefined,
++    } as unknown as Context
++    const server = new HarnessSdkJsonRpcServer(ctx, new FakeTransport())
++    await server.prompt({ sessionId: 'closable', contentBlocks: [{ type: 'text', text: 'go' }] })
++
++    await expect(server.closeSession({ sessionId: 'closable' })).resolves.toEqual({ closed: true })
++    expect(handle.dispose).toHaveBeenCalledOnce()
++
++    // The record is gone: a second close is a no-op, and shutdown skips it.
++    await expect(server.closeSession({ sessionId: 'closable' })).resolves.toEqual({ closed: false })
++    await expect(server.closeSession({ sessionId: 'ghost' })).resolves.toEqual({ closed: false })
++    await server.shutdown()
++    expect(handle.dispose).toHaveBeenCalledOnce()
++  })
++
+   it('coalesces concurrent session creation and retries a failed creation', async () => {
+     let resolveShared: ((handle: AgentHandle) => void) | undefined
+     const sharedCreation = new Promise<AgentHandle>((resolve) => { resolveShared = resolve })
+-- 
+2.39.5 (Apple Git-154)
+
